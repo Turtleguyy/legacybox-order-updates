@@ -1,0 +1,9 @@
+# AI checks
+
+## Brief (Claude, chat)
+
+- Claude listed "quality checked" as internal-only. I asked how we actually knew that. We don't, so it went into the brief as an assumption to confirm.
+- The brief said support could "turn off emails" for a customer, twice, without ever saying how. I caught the gap. We scoped it: engineering handles requests during the 5% rollout, then a toggle in support's existing tool before widening.
+- Claude suggested writing Knock (from the job posting) into the brief as the place per-customer settings live. I cut it, since we haven't confirmed what they use, and kept it as a question.
+- Claude's kill-switch line used "flag" for both the feature flag and the per-customer setting. I flagged the ambiguity and we reworded it.
+- Claude suggested to create a feature flag per event type, but I argued that would be a lot more overhead that would probably never be used. We ended up on a flag per notification risk.
