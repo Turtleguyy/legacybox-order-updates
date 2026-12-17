@@ -6,6 +6,7 @@ import {
   DIGITAL_STEPS,
   EVENT_RULES,
   PHYSICAL_STEPS,
+  TRACKER_STEPS,
   type DigitalStep,
   type EventRule,
   type PhysicalStep,
@@ -53,8 +54,15 @@ export function isStale(order: OrderState, event: OrderEvent): boolean {
   // Any event about an item is stale once that item is digitized: a re-scan
   // or a late alert must not tell the family about it again.
   if ('item' in event && order.items.get(event.item.itemId)?.status === 'digitized') return true;
+  return isBehindTrack(order, event.type);
+}
 
-  const rule: EventRule = EVENT_RULES[event.type];
+/**
+ * The track part of the stale check alone. The digest uses it at 6pm to
+ * re-check news that was fresh when it arrived (SPEC D6).
+ */
+export function isBehindTrack(order: OrderState, type: OrderEvent['type']): boolean {
+  const rule: EventRule = EVENT_RULES[type];
   switch (rule.track) {
     case 'shared':
       return order.physical !== 'none' || order.digital !== 'none';
@@ -65,6 +73,20 @@ export function isStale(order: OrderState, event: OrderEvent): boolean {
     case 'item':
       return false;
   }
+}
+
+export type TrackerStatus = 'done' | 'in_progress' | 'upcoming';
+
+/** The digest's step tracker (SPEC "Tracker display"). */
+export function tracker(order: OrderState): { label: string; status: TrackerStatus }[] {
+  return TRACKER_STEPS.map((s): { label: string; status: TrackerStatus } => {
+    if (s.track === 'shared') return { label: s.label, status: order.received ? 'done' : 'upcoming' };
+    const [steps, current] =
+      s.track === 'physical' ? [PHYSICAL_STEPS as readonly string[], order.physical] : [DIGITAL_STEPS as readonly string[], order.digital];
+    const reached = steps.indexOf(current) >= steps.indexOf(s.step);
+    if (!reached) return { label: s.label, status: 'upcoming' };
+    return { label: s.label, status: 'ongoing' in s && s.ongoing && current === s.step ? 'in_progress' : 'done' };
+  });
 }
 
 /** Applies an event's facts to the order. */

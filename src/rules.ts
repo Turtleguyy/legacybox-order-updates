@@ -1,8 +1,27 @@
-// The rules: what each event means for an order, and (from slice 2) what the
-// family hears about it. Everything a product decision can change lives here.
+// The rules: what each event means for an order, and what the family hears
+// about it, and when. Everything a product decision can change lives here.
 // See SPEC.md for the reasoning behind each entry.
 
 import type { ImmediateMessage } from './messages.ts';
+
+// ---------------------------------------------------------------------------
+// Time zones (SPEC D10)
+// ---------------------------------------------------------------------------
+
+/** The facility's zone: digests go out at its end of day. */
+export const FACILITY_TIME_ZONE = 'America/Chicago';
+
+/**
+ * ASSUMPTION: the data carries no customer time zone. These were assigned by
+ * hand for the work sample. A real build needs a source for this.
+ */
+export const CUSTOMER_TIME_ZONES: Record<string, string> = {
+  cus_77: 'America/New_York',
+  cus_88: 'America/Los_Angeles',
+};
+
+/** Used when a customer has no known zone. Marked as a fallback so support can see it. */
+export const FALLBACK_TIME_ZONE = FACILITY_TIME_ZONE;
 
 // ---------------------------------------------------------------------------
 // Tracks (SPEC D1, D2)
@@ -84,7 +103,13 @@ export const CARRIES_BAD_NEWS: Record<ImmediateEmail, (m: ImmediateMessage) => b
  * ready email goes before alerts, so an alert for an item it already names
  * is dropped instead of repeating the bad news (SPEC D4).
  */
-export const RELEASE_ORDER: Record<ImmediateEmail, number> = { ready: 0, attention: 1, received: 2, shipped: 2 };
+export const RELEASE_ORDER: Record<ImmediateEmail | 'digest', number> = {
+  ready: 0,
+  attention: 1,
+  received: 2,
+  shipped: 2,
+  digest: 3, // last, so it reflects anything released at the same moment
+};
 
 /**
  * Bad news that arrives overnight, customer-local, waits until `endHour`
@@ -115,24 +140,29 @@ export const FORMAT_NOUNS: Record<string, [string, string]> = {
 };
 export const FORMAT_NOUN_FALLBACK: [string, string] = ['item', 'items'];
 
-export type EventType = keyof typeof EVENT_RULES;
-export const EVENT_TYPES = Object.keys(EVENT_RULES) as EventType[];
-
 // ---------------------------------------------------------------------------
-// Time zones (SPEC D10)
+// Daily digest (SPEC D5-D7)
 // ---------------------------------------------------------------------------
-
-/** The facility's zone: digests go out at its end of day. */
-export const FACILITY_TIME_ZONE = 'America/Chicago';
 
 /**
- * ASSUMPTION: the data carries no customer time zone. These were assigned by
- * hand for the work sample. A real build needs a source for this.
+ * One digest per order per day, at the facility's end of day, covering news
+ * that arrived since the previous cutoff. Only sent if there's fresh news.
  */
-export const CUSTOMER_TIME_ZONES: Record<string, string> = {
-  cus_77: 'America/New_York',
-  cus_88: 'America/Los_Angeles',
-};
+export const DIGEST = { hour: 18, timeZone: FACILITY_TIME_ZONE };
 
-/** Used when a customer has no known zone. Marked as a fallback so support can see it. */
-export const FALLBACK_TIME_ZONE = FACILITY_TIME_ZONE;
+/** The steps the digest shows, in order. Quality checked is internal, so it isn't here. */
+export const TRACKER_STEPS = [
+  { label: 'Box received', track: 'shared' },
+  { label: 'Items counted', track: 'physical', step: 'counted' },
+  /** `ongoing`: shown as in progress while the track is on this step. */
+  { label: 'Digitizing', track: 'digital', step: 'digitizing', ongoing: true },
+  { label: 'Memories ready', track: 'digital', step: 'ready' },
+  { label: 'Originals shipped back', track: 'physical', step: 'shipped_back' },
+] as const satisfies readonly (
+  | { label: string; track: 'shared' }
+  | { label: string; track: 'physical'; step: PhysicalStep }
+  | { label: string; track: 'digital'; step: DigitalStep; ongoing?: boolean }
+)[];
+
+export type EventType = keyof typeof EVENT_RULES;
+export const EVENT_TYPES = Object.keys(EVENT_RULES) as EventType[];

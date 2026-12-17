@@ -1,7 +1,7 @@
 import type { ImmediateMessage } from '../messages.ts';
-import { ATTENTION_REASON_FALLBACK, ATTENTION_REASONS, FORMAT_NOUN_FALLBACK, FORMAT_NOUNS, HELP_ASK } from '../rules.ts';
+import { ATTENTION_REASON_FALLBACK, ATTENTION_REASONS, HELP_ASK } from '../rules.ts';
 import { emailPage, h1, html, p, raw, type RenderedEmail } from './layout.ts';
-import { itemName, orderName } from './words.ts';
+import { itemName, noun, orderName } from './words.ts';
 
 export function renderImmediate(m: ImmediateMessage): RenderedEmail {
   const order = orderName(m.orderId);
@@ -41,10 +41,9 @@ export function renderImmediate(m: ImmediateMessage): RenderedEmail {
     }
 
     case 'attention': {
-      const [one, many] = FORMAT_NOUNS[m.item.format] ?? FORMAT_NOUN_FALLBACK;
       const name = m.item.label
-        ? html`your ${one} labeled <strong>“${m.item.label}”</strong>`
-        : html`one of your ${many}`;
+        ? html`your ${noun(m.item.format)} labeled <strong>“${m.item.label}”</strong>`
+        : html`one of your ${noun(m.item.format, true)}`;
       const reason = ATTENTION_REASONS[m.reason] ?? ATTENTION_REASON_FALLBACK;
       return emailPage(
         `An update about ${m.item.label ? `“${m.item.label}”` : 'one of your items'} (${order})`,

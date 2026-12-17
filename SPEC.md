@@ -12,7 +12,7 @@ Built from BRIEF.md. This spec covers the piece that decides what a family hears
 | D4  | **At release, check again.** At 08:00 a held needs-attention email is dropped if the item has been digitized (`resolved`), or if a ready email that names the item has already gone out (`covered_by_ready`). Otherwise it's sent, with the item's latest reason. Held emails released at the same moment go ready first, so the ready email covers alerts instead of repeating them. A held ready email is rebuilt at release, so an item fixed overnight isn't named. Ready on its own doesn't resolve an item, so an alert that arrives after the ready email is still sent. |
 | D5  | **Digest window** runs from the previous 18:00 America/Chicago cutoff (exclusive) to this one (inclusive), by arrival time. An event exactly at the cutoff counts toward that cutoff's digest. A digest is sent only if a non-stale digest event (counted, digitized) arrived in the window.                |
 | D6  | **No digitizing news after ready.** This follows from D2: once the digital track is at ready, `item_digitized` is stale. So an order that's ready gets no further digests unless a physical digest event arrives, and none ever does in practice.                                                           |
-| D7  | **Unresolved problems aren't repeated.** The needs-attention email is the only message about a problem. Digests show a neutral count ("1 we're looking after"). When an item whose needs-attention email _was sent_ is digitized, that day's digest says so by name ("Good news: _Wedding_ is done").       |
+| D7  | **Unresolved problems aren't repeated.** The needs-attention email is the only message about a problem. Digests show a neutral note ("We're still looking after the item we wrote to you about") counting only items whose alert was actually sent. When an item whose needs-attention email _was sent_ is digitized, that day's digest says so by name ("Good news: _Wedding_ is done"). Both are attention content, so they're hidden when `needsAttention` is off. |
 | D8  | **One counted unit = one item.** Unlabeled items fall back to format nouns (singular and plural) from the rules file, with "item/items" for unknown formats.                                                                                                                                                |
 | D9  | **Clock.** Arrival time = the latest `occurred_at` seen so far in file order. A timer fires once the clock moves past its time. At the end of the input, timers fire up to `--until`. If `--until` isn't given, they fire up to the first 6pm Chicago cutoff at or after the last arrival, so the final digest goes out (and any alert held from the night before is released).  |
 | D10 | **Time zones (assumption).** cus_77 = America/New_York, cus_88 = America/Los_Angeles. An unknown customer falls back to America/Chicago and is marked in the sent log. Time zones are handled with `Intl` only, plus a small wall-clock → UTC helper.                                                       |
@@ -77,9 +77,9 @@ That's 9 digests and 8 immediate emails, and cus_77 gets two digests on 12-03 wi
 
 ## Layout and commands
 
-`src/{events,time,state,rules,engine,cli}.ts`, `src/render/{immediate,digest,layout}.ts`, `test/*.test.ts`.
+`src/{events,time,state,rules,messages,engine,cli}.ts`, `src/render/{index,immediate,digest,layout,words}.ts`, `test/*.test.ts`.
 Dependencies: `typescript`, `vitest`, `@types/node`. The CLI runs with Node's built-in TypeScript support (Node ≥ 22.18), so `tsx` isn't needed.
-`npm test` runs all tests. `npm run emails -- [--until ISO]` writes `out/`.
+`npm test` type-checks and runs all tests. `npm run emails -- [--events path] [--out dir] [--until ISO]` writes `out/emails/*.html`, `out/sent-log.json`, and `out/index.html` (every email sent, with UTC and customer-local send times).
 
 ## Slices
 
@@ -144,8 +144,11 @@ Tests:
 - Labels are HTML-escaped ("Beach '91", "Dad's films").
 - The tracker shows received as done for ord_1042 (implied by counted) and never shows quality checked.
 - _Synthetic:_ an order with digitizing but no physical event shows received as done and counted as not done.
+- When every item is digitized but ready hasn't arrived (ord_1042 12-03), the digest says "All 6 items digitized" and that we'll email when the memories are ready, never "6 of 6 done" or anything that implies ready. Partly digitized orders say "N of M done".
 - "Good news: Wedding" appears on ord_1042 12-03. No good-news line appears if the attention email was never sent.
 - ord_1043 12-05 and 12-06 show "1 we're looking after" without repeating the reason.
 - The two cus_77 digests on 12-03 have different subjects.
-- With the `digest` flag off → no digests, and the immediate emails are unchanged.
-- The CLI writes one HTML file per send and a `sent-log.json` that matches the engine's output.
+- With the `digest` flag off → no digests (each logged as `flag_off`), and the immediate emails are unchanged. With `needsAttention` off → no "looking after" note and no good news.
+- _Synthetic:_ the cutoff follows Central DST (23:00Z in July). A late event goes in the digest for when it arrived. A day with only immediate news gets no digest. A stale re-scan doesn't trigger one.
+- _Synthetic:_ an alert held overnight and resolved before 8am → the item appears as a normal digitized item, with no good-news line.
+- The CLI writes one HTML file per send (17), a `sent-log.json` that matches the engine's decisions, and an index linking every email. `--until` is honored.

@@ -1,10 +1,15 @@
 import { FORMAT_NOUN_FALLBACK, FORMAT_NOUNS } from '../rules.ts';
 import type { ItemRef } from '../messages.ts';
 
-/** "1 VHS tape", "3 VHS tapes", "2 items" (SPEC D8). */
+/** "VHS tape" or "VHS tapes"; "item(s)" for an unknown format (SPEC D8). */
+export function noun(format: string, many = false): string {
+  const [one, plural] = FORMAT_NOUNS[format] ?? FORMAT_NOUN_FALLBACK;
+  return many ? plural : one;
+}
+
+/** "1 VHS tape", "3 VHS tapes", "2 items". */
 export function countNoun(n: number, format: string): string {
-  const [one, many] = FORMAT_NOUNS[format] ?? FORMAT_NOUN_FALLBACK;
-  return `${n} ${n === 1 ? one : many}`;
+  return `${n} ${noun(format, n !== 1)}`;
 }
 
 /** "a, b and c" */

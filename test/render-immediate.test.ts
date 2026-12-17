@@ -8,7 +8,7 @@ const ids = { orderId: 'ord_1042', customerId: 'cus_77' };
 const text = (html: string) => html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ');
 
 describe('immediate email rendering', () => {
-  const sent = run(realEvents()).sent;
+  const sent = run(realEvents()).sent.filter((d) => d.email !== 'digest');
   const rendered = (orderId: string, email: string) =>
     renderImmediate(sent.find((d) => d.orderId === orderId && d.email === email)!.message as ImmediateMessage);
 

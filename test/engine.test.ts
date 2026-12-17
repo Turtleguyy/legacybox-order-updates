@@ -5,7 +5,9 @@ import { ev, realEvents } from './helpers.ts';
 
 const brief = (d: Decision, withEvent = true) =>
   [d.at, d.outcome, d.reason, d.orderId, d.email, withEvent && d.eventId].filter(Boolean).join(' ');
-const sends = (r: ReturnType<typeof run>) => r.sent.map((d) => `${d.at} ${d.orderId} ${d.email}`);
+// Slice 2 tests look at immediate emails only; digests are covered in digest.test.ts.
+const imm = (r: ReturnType<typeof run>) => r.sent.filter((d) => d.email !== 'digest');
+const sends = (r: ReturnType<typeof run>) => imm(r).map((d) => `${d.at} ${d.orderId} ${d.email}`);
 const byEvent = (r: ReturnType<typeof run>, id: string) => r.decisions.filter((d) => d.eventId === id).map((d) => brief(d));
 
 describe('immediate updates on events.json', () => {
@@ -61,12 +63,12 @@ describe('immediate updates on events.json', () => {
   });
 
   it("ord_1042's ready email names nothing as unrecovered (Wedding was digitized first)", () => {
-    const ready = r.sent.find((d) => d.orderId === 'ord_1042' && d.email === 'ready')!;
+    const ready = imm(r).find((d) => d.orderId === 'ord_1042' && d.email === 'ready')!;
     expect(ready.message).toMatchObject({ email: 'ready', unrecovered: [] });
   });
 
   it('never sends the same dedupe key twice', () => {
-    const keys = r.sent.map((d) => d.key);
+    const keys = imm(r).map((d) => d.key);
     expect(new Set(keys).size).toBe(keys.length);
   });
 
@@ -88,7 +90,7 @@ const tick = (at: string) => ev('box_received', at, {}, { order: 'ord_clock' });
 
 const runSyn = (events: OrderEvent[], options?: RunOptions) => run(events, options);
 const ofOrder = (r: ReturnType<typeof run>) =>
-  r.decisions.filter((d) => d.orderId === 'ord_test').map((d) => brief(d, false));
+  r.decisions.filter((d) => d.orderId === 'ord_test' && d.email !== 'digest').map((d) => brief(d, false));
 
 describe('overnight hold and recheck (synthetic)', () => {
   it('drops a held alert when the item is digitized before 8am', () => {
@@ -117,9 +119,9 @@ describe('overnight hold and recheck (synthetic)', () => {
       '2026-12-09T13:00:00.000Z sent ord_test ready',
       '2026-12-09T13:00:00.000Z dropped covered_by_ready ord_test attention',
     ]);
-    const readyMsg = r.sent.find((d) => d.email === 'ready')!.message;
+    const readyMsg = imm(r).find((d) => d.email === 'ready')!.message;
     expect(readyMsg).toMatchObject({ partial: true, unrecovered: [{ itemId: 'itm_9', label: 'Graduation' }] });
-    const mentions = r.sent.filter((d) => JSON.stringify(d.message).includes('itm_9'));
+    const mentions = imm(r).filter((d) => JSON.stringify(d.message).includes('itm_9'));
     expect(mentions).toHaveLength(1);
   });
 
@@ -138,7 +140,7 @@ describe('overnight hold and recheck (synthetic)', () => {
     ]);
     const readyDecisions = r.decisions.filter((d) => d.email === 'ready').map((d) => `${d.at} ${d.outcome}`);
     expect(readyDecisions).toEqual(['2026-12-09T07:00:00.000Z held', '2026-12-09T13:00:00.000Z sent']);
-    expect(r.sent.find((d) => d.email === 'ready')!.message).toMatchObject({ partial: false, unrecovered: [] });
+    expect(imm(r).find((d) => d.email === 'ready')!.message).toMatchObject({ partial: false, unrecovered: [] });
   });
 
   it('a held alert goes out with the latest reason for that item', () => {
@@ -153,13 +155,13 @@ describe('overnight hold and recheck (synthetic)', () => {
       '2026-12-09T13:00:00.000Z sent ord_test attention',
       '2026-12-09T13:00:00.000Z dropped already_sent ord_test attention',
     ]);
-    expect(r.sent[0]!.message).toMatchObject({ reason: 'cannot_play_mold' });
+    expect(imm(r)[0]!.message).toMatchObject({ reason: 'cannot_play_mold' });
   });
 
   it('sends an alert that arrives after the ready email (not named, still true)', () => {
     const r = runSyn([counted('2026-12-08T15:00:00Z'), ready('2026-12-09T15:00:00Z'), attention('2026-12-09T16:00:00Z')]);
-    expect(r.sent.map((d) => d.email)).toEqual(['ready', 'attention']);
-    expect(r.sent[0]!.message).toMatchObject({ unrecovered: [] });
+    expect(imm(r).map((d) => d.email)).toEqual(['ready', 'attention']);
+    expect(imm(r)[0]!.message).toMatchObject({ unrecovered: [] });
   });
 
   it('names an unresolved item in the ready email without sending a second alert', () => {
@@ -168,11 +170,11 @@ describe('overnight hold and recheck (synthetic)', () => {
       attention('2026-12-08T16:00:00Z'), // 11:00 NY: sent now
       ready('2026-12-10T15:00:00Z'),
     ]);
-    expect(r.sent.map((d) => `${d.at} ${d.email}`)).toEqual([
+    expect(imm(r).map((d) => `${d.at} ${d.email}`)).toEqual([
       '2026-12-08T16:00:00.000Z attention',
       '2026-12-10T15:00:00.000Z ready',
     ]);
-    expect(r.sent[1]!.message).toMatchObject({ unrecovered: [{ itemId: 'itm_9', format: 'VHS', label: '' }] });
+    expect(imm(r)[1]!.message).toMatchObject({ unrecovered: [{ itemId: 'itm_9', format: 'VHS', label: '' }] });
   });
 
   it('a second alert for the same item is not sent again', () => {
@@ -248,7 +250,7 @@ describe('end of input (synthetic)', () => {
 describe('two tracks (synthetic, SPEC D2)', () => {
   it('sends both shipped back and a later ready', () => {
     const r = runSyn([ev('box_shipped_back', '2026-12-09T15:00:00Z'), ready('2026-12-09T16:00:00Z')]);
-    expect(r.sent.map((d) => d.email)).toEqual(['shipped', 'ready']);
+    expect(imm(r).map((d) => d.email)).toEqual(['shipped', 'ready']);
   });
 
   it('drops box received after digitizing has started', () => {
@@ -258,7 +260,7 @@ describe('two tracks (synthetic, SPEC D2)', () => {
 
   it('sends nothing immediate for counted, even after shipped back', () => {
     const r = runSyn([ev('box_shipped_back', '2026-12-09T15:00:00Z'), counted('2026-12-09T16:00:00Z')]);
-    expect(r.sent.map((d) => d.email)).toEqual(['shipped']);
+    expect(imm(r).map((d) => d.email)).toEqual(['shipped']);
   });
 });
 
@@ -286,8 +288,8 @@ describe('feature flags (SPEC D11)', () => {
     const r = runSyn([counted('2026-12-08T15:00:00Z'), attention('2026-12-08T16:00:00Z'), ready('2026-12-10T15:00:00Z')], {
       flags: { needsAttention: false },
     });
-    expect(r.sent.map((d) => d.email)).toEqual(['ready']);
-    expect(r.sent[0]!.message).toMatchObject({ partial: true, unrecovered: [] });
+    expect(imm(r).map((d) => d.email)).toEqual(['ready']);
+    expect(imm(r)[0]!.message).toMatchObject({ partial: true, unrecovered: [] });
   });
 
   it('digest off: immediate emails unchanged', () => {

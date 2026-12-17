@@ -28,7 +28,24 @@ export type ImmediateMessage = MessageBase &
     | { email: 'attention'; item: ItemRef; reason: string }
   );
 
-export type Message = ImmediateMessage;
+export interface DigestMessage extends MessageBase {
+  email: 'digest';
+  /** The facility (Chicago) date the digest covers, YYYY-MM-DD. */
+  date: string;
+  progress: { done: number; total: number };
+  /** Set when items were counted in this window: items per format. */
+  counted?: Record<string, number>;
+  /** Items digitized in this window, in arrival order. */
+  digitized: ItemRef[];
+  /** Items the family was alerted about that are now done (SPEC D7). */
+  goodNews: ItemRef[];
+  /** Items still needing attention that the family has heard about. No reasons repeated. */
+  lookingAfter: number;
+  tracker: { label: string; status: 'done' | 'in_progress' | 'upcoming' }[];
+}
+
+export type Message = ImmediateMessage | DigestMessage;
+export type EmailKind = Message['email'];
 
 // Keeps the message kinds and the rules' email names in step.
 type _Check = ImmediateMessage['email'] extends ImmediateEmail

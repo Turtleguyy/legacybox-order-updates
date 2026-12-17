@@ -2,11 +2,11 @@
 // when. The rules themselves are data in rules.ts. This file only applies them.
 
 import type { OrderEvent } from './events.ts';
-import type { ImmediateMessage, ItemRef, Message } from './messages.ts';
+import type { DigestMessage, EmailKind, ImmediateMessage, ItemRef, Message } from './messages.ts';
 import {
   CARRIES_BAD_NEWS,
+  DIGEST,
   EVENT_RULES,
-  FACILITY_TIME_ZONE,
   FLAGS,
   OVERNIGHT,
   RELEASE_ORDER,
@@ -14,13 +14,13 @@ import {
   type Flags,
   type ImmediateEmail,
 } from './rules.ts';
-import { applyEvent, isStale, newOrder, type OrderState } from './state.ts';
-import { customerTimeZone, nextLocalTime, wallTime } from './time.ts';
+import { applyEvent, isBehindTrack, isStale, newOrder, progress, tracker, type OrderState } from './state.ts';
+import { customerTimeZone, localDate, nextLocalTime, wallTime } from './time.ts';
 
 export type DropReason =
   | 'duplicate' // same event_id seen before
   | 'invalid' // inconsistent with earlier events (see `detail`); skipped, the run carries on
-  | 'stale' // behind where the order already is (SPEC D2)
+  | 'stale' // behind where the order already is (SPEC D2); for a digest, all its news went stale (D6)
   | 'internal' // never shown to families (quality checked)
   | 'flag_off' // its feature flag is off (SPEC D11)
   | 'already_sent' // that update already went out
@@ -37,7 +37,7 @@ export interface Decision {
   customerId: string;
   /** The event behind the decision. */
   eventId?: string;
-  email?: ImmediateEmail;
+  email?: EmailKind;
   /** Never the same key twice among sends. */
   key?: string;
   /** For held alerts: when they'll be checked again. */
@@ -67,8 +67,12 @@ export interface RunResult {
 
 type ImmediateRule = Extract<EventRule, { send: 'immediate' }>;
 
-/** A held update, checked again and sent (or dropped) when it fires. */
-type Timer = { at: number; seq: number; kind: 'release'; event: OrderEvent; rule: ImmediateRule };
+type Timer = { at: number; seq: number } & (
+  /** A held update, checked again and sent (or dropped) when it fires. */
+  | { kind: 'release'; event: OrderEvent; rule: ImmediateRule }
+  /** An order's 6pm digest cutoff. */
+  | { kind: 'digest'; orderId: string }
+);
 
 /** What has been said to each order's family so far. */
 interface Notified {
@@ -77,6 +81,9 @@ interface Notified {
   namedInReady: Set<string>;
   /** Items whose needs-attention email went out. */
   attentionSent: Set<string>;
+  /** Digest news that arrived since the last cutoff, and whether a cutoff is scheduled. */
+  digestNews: OrderEvent[];
+  digestScheduled: boolean;
 }
 
 export function run(events: OrderEvent[], options: RunOptions = {}): RunResult {
@@ -102,7 +109,7 @@ class Engine {
   run(events: OrderEvent[]): RunResult {
     for (const event of events) this.receive(event);
     if (this.clock > -Infinity) {
-      this.fireTimers(this.until ?? nextLocalTime(this.clock, FACILITY_TIME_ZONE, 18), true);
+      this.fireTimers(this.until ?? nextLocalTime(this.clock, DIGEST.timeZone, DIGEST.hour), true);
     }
     return {
       decisions: this.decisions,
@@ -137,8 +144,18 @@ class Engine {
       case 'never':
         this.log(order, { outcome: 'dropped', reason: 'internal', eventId: event.eventId });
         return;
-      case 'digest':
-        return; // Slice 3.
+      case 'digest': {
+        if (stale) return;
+        const n = this.notifiedFor(order);
+        n.digestNews.push(event);
+        if (!n.digestScheduled) {
+          // The window is (previous cutoff, this cutoff]: an event at exactly 6pm makes that day's digest.
+          const at = nextLocalTime(this.clock, DIGEST.timeZone, DIGEST.hour);
+          this.timers.push({ at, seq: this.seq++, kind: 'digest', orderId: order.orderId });
+          n.digestScheduled = true;
+        }
+        return;
+      }
       case 'immediate': {
         const base = { eventId: event.eventId, email: rule.email };
         if (stale) return this.log(order, { ...base, outcome: 'dropped', reason: 'stale' });
@@ -173,6 +190,49 @@ class Engine {
     n.sentKeys.add(key);
     if (message.email === 'attention') n.attentionSent.add(message.item.itemId);
     if (message.email === 'ready') for (const i of message.unrecovered) n.namedInReady.add(i.itemId);
+    this.log(order, { ...base, outcome: 'sent', message }, at);
+  }
+
+  /** The 6pm cutoff for one order (SPEC D5, D6, D7). */
+  private sendDigest(order: OrderState, at: number): void {
+    const n = this.notifiedFor(order);
+    const news = n.digestNews;
+    n.digestNews = [];
+    n.digestScheduled = false;
+
+    const date = localDate(at, DIGEST.timeZone);
+    const key = `digest:${order.orderId}:${date}`;
+    const base = { email: 'digest' as const, key };
+    const drop = (reason: DropReason) => this.log(order, { ...base, outcome: 'dropped', reason }, at);
+
+    // News fresh on arrival can go stale by 6pm: digitizing after ready.
+    const fresh = news.filter((e) => !isBehindTrack(order, e.type));
+    if (fresh.length === 0) return drop('stale');
+    if (!this.flags.digest) return drop('flag_off');
+    if (n.sentKeys.has(key)) return drop('already_sent');
+
+    const ref = (itemId: string): ItemRef => {
+      const { format, label } = order.items.get(itemId)!;
+      return { itemId, format, label };
+    };
+    const digitized = fresh.flatMap((e) => ('item' in e ? [ref(e.item.itemId)] : []));
+    const counted = fresh.some((e) => 'counts' in e);
+    const message: DigestMessage = {
+      orderId: order.orderId,
+      customerId: order.customerId,
+      email: 'digest',
+      date,
+      progress: progress(order),
+      ...(counted ? { counted: { ...order.expected } } : {}),
+      digitized,
+      goodNews: digitized.filter((i) => n.attentionSent.has(i.itemId)),
+      // Attention content: hidden with its flag, like the ready email's list (SPEC D11).
+      lookingAfter: this.flags.needsAttention
+        ? [...order.items.values()].filter((i) => i.status === 'needs_attention' && n.attentionSent.has(i.itemId)).length
+        : 0,
+      tracker: tracker(order),
+    };
+    n.sentKeys.add(key);
     this.log(order, { ...base, outcome: 'sent', message }, at);
   }
 
@@ -211,13 +271,13 @@ class Engine {
    */
   private fireTimers(upTo: number, inclusive: boolean): void {
     for (;;) {
-      this.timers.sort(
-        (a, b) => a.at - b.at || RELEASE_ORDER[a.rule.email] - RELEASE_ORDER[b.rule.email] || a.seq - b.seq,
-      );
+      const rank = (t: Timer) => RELEASE_ORDER[t.kind === 'digest' ? 'digest' : t.rule.email];
+      this.timers.sort((a, b) => a.at - b.at || rank(a) - rank(b) || a.seq - b.seq);
       const next = this.timers[0];
       if (!next || next.at > upTo || (!inclusive && next.at === upTo)) return;
       this.timers.shift();
-      this.deliver(this.orders.get(next.event.orderId)!, next.event, next.rule, next.at);
+      if (next.kind === 'digest') this.sendDigest(this.orders.get(next.orderId)!, next.at);
+      else this.deliver(this.orders.get(next.event.orderId)!, next.event, next.rule, next.at);
     }
   }
 
@@ -233,7 +293,7 @@ class Engine {
   private notifiedFor(order: OrderState): Notified {
     let n = this.notified.get(order.orderId);
     if (!n) {
-      n = { sentKeys: new Set(), namedInReady: new Set(), attentionSent: new Set() };
+      n = { sentKeys: new Set(), namedInReady: new Set(), attentionSent: new Set(), digestNews: [], digestScheduled: false };
       this.notified.set(order.orderId, n);
     }
     return n;

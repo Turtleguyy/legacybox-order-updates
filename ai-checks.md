@@ -21,3 +21,8 @@
 - Claude caught an issue with one of the feature flags. If the needs attention emails are turned off, the ready email would report everything was good. The fix is to check for unrecovered items in the ready message.
 - Claude found an edge-case where a ready email could contain information about a problem before the customer had been notified about it. Fixed by holding off ready emails until morning if there unrecovered items.
 - Claude found a problem with the event engine where malformed event data would stop the whole run. Fixed by catching those events, logging them as invalid, and continuing on.
+
+## Slice 3
+
+- Claude caught a case where all the items could be done digitizing before we had received a ready event, so the digest email would imply the order was ready when it might not be. Fixed by adjusting the wording for that case to acknowledge the actual state.
+- Claude added out/index.html during slice 3 without being asked. I had planned to create something like this to provide an easy way to see the output, but apparently Claude can sometimes read minds.
