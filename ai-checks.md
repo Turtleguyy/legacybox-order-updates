@@ -7,3 +7,5 @@
 - Claude suggested writing Knock (from the job posting) into the brief as the place per-customer settings live. I cut it, since we haven't confirmed what they use, and kept it as a question.
 - Claude's kill-switch line used "flag" for both the feature flag and the per-customer setting. I flagged the ambiguity and we reworded it.
 - Claude suggested to create a feature flag per event type, but I argued that would be a lot more overhead that would probably never be used. We ended up on a flag per notification risk.
+- Claude was assuming a single sequence of events, so if an order shipped before it was marked as ready, the "ready" notification would never be sent. Fixed by splitting events into two tracks.
+- Claude caught an issue where the received event could be skipped, but the suggested fix would have only fixed the visible issue, not the underlying problem. Fixed by making the received event the basis of both tracks.

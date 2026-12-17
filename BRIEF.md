@@ -13,10 +13,10 @@ Other family members are out of scope for now. When multiplayer lands, the owner
 Email only. Every update is one of three kinds:
 
 - **Right away:** box received, an item needs attention, memories are ready, originals shipped back.
-- **Daily digest:** items counted and digitizing progress ("37 of 142 done"), plus a simple tracker of which steps are complete. One digest per order per day, at 6pm Central when the facility's day wraps up, and only if something happened that day.
+- **Daily digest:** items counted and digitizing progress ("37 of 142 done"), plus a simple tracker of which steps are complete. One digest per order per day, at 6pm Central when the facility's day wraps up, and only if something happened that day. Items needing attention stay in the digest as a short note until they're resolved. The alert isn't repeated. When one they've heard about resolves, the next digest says so. If an order is ready with items we couldn't recover, the ready email names them.
 - **Never:** duplicates, and anything that's no longer true (no "we got your box" after "your memories are ready"). Quality checks stay internal. They always land right before "ready" and don't give the family anything to act on.
 
-If an update skips a step (shipped before we've seen "ready"), we don't send the missing step on its own. The later update implies it, and the digest tracker shows it as done.
+"Received" comes before everything. After that, the box (counted, shipped back) and the memories (digitizing, ready) move on their own, since originals could ship before the library is ready. If an update skips a step (counted before we've seen "received"), we don't send the missing step on its own. The later update implies it, and the digest tracker shows it as done.
 
 Bad news overnight waits until 8am the customer's time. That gives a problem a chance to resolve (a repaired tape) before we worry anyone, and they still hear about it the same morning, not days later.
 
@@ -61,6 +61,8 @@ Kill switch: turn off any one flag without touching the others. If "needs attent
 - What goes wrong, how often, and how long do repairs take?
 - Can an item that "needs attention" usually be saved?
 - When do we actually know the item count?
+- Can originals ship back before the library is ready?
+- When an order is ready, is every item that needed attention either digitized or confirmed unrecoverable?
 
 **Support, then a few customers to fill the gaps:**
 
