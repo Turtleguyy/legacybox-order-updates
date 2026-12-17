@@ -1,0 +1,888 @@
+diff --git a/SPEC.md b/SPEC.md
+index 29f02b9..146e674 100644
+--- a/SPEC.md
++++ b/SPEC.md
+@@ -77,7 +77,7 @@ That's 9 digests and 8 immediate emails, and cus_77 gets two digests on 12-03 wi
+ ## Layout and commands
+ 
+ `src/{events,time,state,rules,engine,cli}.ts`, `src/render/{immediate,digest,layout}.ts`, `test/*.test.ts`.
+-Dependencies: `typescript`, `vitest`, `tsx`, `@types/node`.
++Dependencies: `typescript`, `vitest`, `@types/node`. The CLI runs with Node's built-in TypeScript support (Node ≥ 22.18), so `tsx` isn't needed.
+ `npm test` runs all tests. `npm run emails -- [--until ISO]` writes `out/`.
+ 
+ ## Slices
+@@ -89,7 +89,7 @@ Covers loading and validating the events, dedupe, the arrival clock, the two-tra
+ Tests:
+ 
+ - Loads 134 raw events, of which 126 are unique. Each of the 8 duplicate IDs is kept once (the first occurrence).
+-- The arrival clock gives exactly the 6 late events (evt_0124, evt_0001, evt_0067, evt_0080, evt_0083, evt_0086) an arrival later than their `occurred_at`.
++- The arrival clock gives exactly the 5 late events (evt_0124, evt_0001, evt_0080, evt_0083, evt_0086) an arrival later than their `occurred_at`. (evt_0067 looks late only in its duplicate copy, which dedupe removes first.)
+ - ord_2001: quality checked after ready leaves the digital track at ready.
+ - ord_1042: box received after counted marks the event stale, and received is already set by the counted event.
+ - _Synthetic:_ the first event is `item_digitized` → received is implied, and the physical track stays at none.
+=== src/events.ts
+     1	import { readFileSync } from 'node:fs';
+     2	import { EVENT_RULES, type EventType } from './rules.ts';
+     3	
+     4	export interface ItemData {
+     5	  itemId: string;
+     6	  format: string;
+     7	  /** Empty when the family didn't label the item. */
+     8	  label: string;
+     9	}
+    10	
+    11	interface Base {
+    12	  eventId: string;
+    13	  orderId: string;
+    14	  customerId: string;
+    15	  /** Milliseconds since the epoch. */
+    16	  occurredAt: number;
+    17	}
+    18	
+    19	export type OrderEvent = Base &
+    20	  (
+    21	    | { type: 'box_received' | 'box_shipped_back' | 'order_quality_checked' | 'order_ready' }
+    22	    | { type: 'items_counted'; counts: Record<string, number> }
+    23	    | { type: 'item_digitized'; item: ItemData }
+    24	    | { type: 'item_needs_attention'; item: ItemData; reason: string }
+    25	  );
+    26	
+    27	/** An event as the system first saw it. */
+    28	export interface ArrivedEvent {
+    29	  event: OrderEvent;
+    30	  /** The latest `occurredAt` seen so far, this event included (SPEC D9). */
+    31	  arrivedAt: number;
+    32	  /** True when the event occurred before something already seen. */
+    33	  late: boolean;
+    34	}
+    35	
+    36	export class EventFormatError extends Error {}
+    37	
+    38	export function loadEvents(path: string | URL): OrderEvent[] {
+    39	  return parseEvents(JSON.parse(readFileSync(path, 'utf8')));
+    40	}
+    41	
+    42	export function parseEvents(json: unknown): OrderEvent[] {
+    43	  if (!Array.isArray(json)) throw new EventFormatError('events: expected a JSON array');
+    44	  return json.map((raw, i) => parseEvent(raw, i));
+    45	}
+    46	
+    47	function parseEvent(raw: unknown, index: number): OrderEvent {
+    48	  const id = isRecord(raw) && typeof raw.event_id === 'string' ? raw.event_id : undefined;
+    49	  const fail = (problem: string): never => {
+    50	    throw new EventFormatError(`events[${index}]${id ? ` (${id})` : ''}: ${problem}`);
+    51	  };
+    52	  if (!isRecord(raw)) return fail('expected an object');
+    53	
+    54	  const str = (obj: Record<string, unknown>, key: string, where = ''): string => {
+    55	    const v = obj[key];
+    56	    if (typeof v !== 'string') return fail(`${where}${key} must be a string`);
+    57	    return v;
+    58	  };
+    59	  const nonEmpty = (obj: Record<string, unknown>, key: string, where = ''): string => {
+    60	    const v = str(obj, key, where);
+    61	    if (v === '') return fail(`${where}${key} must not be empty`);
+    62	    return v;
+    63	  };
+    64	
+    65	  const occurredAtText = nonEmpty(raw, 'occurred_at');
+    66	  const occurredAt = Date.parse(occurredAtText);
+    67	  // Require an explicit zone so the instant is unambiguous.
+    68	  if (Number.isNaN(occurredAt) || !/(Z|[+-]\d\d:\d\d)$/.test(occurredAtText)) {
+    69	    fail(`occurred_at is not an ISO 8601 time with a zone: ${JSON.stringify(occurredAtText)}`);
+    70	  }
+    71	
+    72	  const type = nonEmpty(raw, 'type');
+    73	  if (!Object.hasOwn(EVENT_RULES, type)) fail(`unknown type ${JSON.stringify(type)}`);
+    74	  const data = raw.data ?? {};
+    75	  if (!isRecord(data)) return fail('data must be an object');
+    76	
+    77	  const base: Base = {
+    78	    eventId: nonEmpty(raw, 'event_id'),
+    79	    orderId: nonEmpty(raw, 'order_id'),
+    80	    customerId: nonEmpty(raw, 'customer_id'),
+    81	    occurredAt,
+    82	  };
+    83	  const item = (): ItemData => ({
+    84	    itemId: nonEmpty(data, 'item_id', 'data.'),
+    85	    format: nonEmpty(data, 'format', 'data.'),
+    86	    label: typeof data.label === 'string' ? data.label.trim() : '',
+    87	  });
+    88	
+    89	  switch (type as EventType) {
+    90	    case 'items_counted': {
+    91	      const counts = data.counts;
+    92	      if (!isRecord(counts)) return fail('data.counts must be an object');
+    93	      for (const [format, n] of Object.entries(counts)) {
+    94	        if (!Number.isInteger(n) || (n as number) < 0) {
+    95	          fail(`data.counts.${format} must be a whole number`);
+    96	        }
+    97	      }
+    98	      return { ...base, type: 'items_counted', counts: counts as Record<string, number> };
+    99	    }
+   100	    case 'item_digitized':
+   101	      return { ...base, type: 'item_digitized', item: item() };
+   102	    case 'item_needs_attention':
+   103	      return { ...base, type: 'item_needs_attention', item: item(), reason: nonEmpty(data, 'reason', 'data.') };
+   104	    default:
+   105	      return { ...base, type: type as 'box_received' };
+   106	  }
+   107	}
+   108	
+   109	export interface Deduped {
+   110	  unique: OrderEvent[];
+   111	  /** Every later copy of an event_id, in file order. */
+   112	  duplicates: { event: OrderEvent; identical: boolean }[];
+   113	}
+   114	
+   115	/** Keeps the first event with each event_id (SPEC rule: never the same update twice). */
+   116	export function dedupe(events: OrderEvent[]): Deduped {
+   117	  const first = new Map<string, OrderEvent>();
+   118	  const unique: OrderEvent[] = [];
+   119	  const duplicates: Deduped['duplicates'] = [];
+   120	  for (const event of events) {
+   121	    const kept = first.get(event.eventId);
+   122	    if (kept) {
+   123	      duplicates.push({ event, identical: JSON.stringify(kept) === JSON.stringify(event) });
+   124	    } else {
+   125	      first.set(event.eventId, event);
+   126	      unique.push(event);
+   127	    }
+   128	  }
+   129	  return { unique, duplicates };
+   130	}
+   131	
+   132	/**
+   133	 * File order is arrival order. The data has no arrival time, so an event's
+   134	 * arrival is the latest occurred_at seen so far (SPEC D9).
+   135	 */
+   136	export function withArrival(events: OrderEvent[]): ArrivedEvent[] {
+   137	  let clock = -Infinity;
+   138	  return events.map((event) => {
+   139	    const late = event.occurredAt < clock;
+   140	    clock = Math.max(clock, event.occurredAt);
+   141	    return { event, arrivedAt: clock, late };
+   142	  });
+   143	}
+   144	
+   145	function isRecord(v: unknown): v is Record<string, unknown> {
+   146	  return typeof v === 'object' && v !== null && !Array.isArray(v);
+   147	}
+=== src/rules.ts
+     1	// The rules: what each event means for an order, and (from slice 2) what the
+     2	// family hears about it. Everything a product decision can change lives here.
+     3	// See SPEC.md for the reasoning behind each entry.
+     4	
+     5	// ---------------------------------------------------------------------------
+     6	// Tracks (SPEC D1, D2)
+     7	//
+     8	// "Received" comes before everything. After it, the box (physical) and the
+     9	// memories (digital) move independently. Steps only move forward.
+    10	// ---------------------------------------------------------------------------
+    11	
+    12	export const PHYSICAL_STEPS = ['none', 'counted', 'shipped_back'] as const;
+    13	export const DIGITAL_STEPS = ['none', 'digitizing', 'quality_checked', 'ready'] as const;
+    14	
+    15	export type PhysicalStep = (typeof PHYSICAL_STEPS)[number];
+    16	export type DigitalStep = (typeof DIGITAL_STEPS)[number];
+    17	
+    18	export type EventRule =
+    19	  /** "Received": step 0 of both tracks. Stale once either track has moved past it. */
+    20	  | { track: 'shared' }
+    21	  /** A step on the physical track. Stale once the track has reached `staleFrom`. */
+    22	  | { track: 'physical'; step: PhysicalStep; staleFrom?: PhysicalStep }
+    23	  /** A step on the digital track. Stale once the track has reached `staleFrom`. */
+    24	  | { track: 'digital'; step: DigitalStep; staleFrom?: DigitalStep }
+    25	  /** About one item, not the order. Stale once that item is digitized. */
+    26	  | { track: 'item' };
+    27	
+    28	export const EVENT_RULES = {
+    29	  box_received: { track: 'shared' },
+    30	  items_counted: { track: 'physical', step: 'counted', staleFrom: 'shipped_back' },
+    31	  box_shipped_back: { track: 'physical', step: 'shipped_back' },
+    32	  item_digitized: { track: 'digital', step: 'digitizing', staleFrom: 'ready' },
+    33	  order_quality_checked: { track: 'digital', step: 'quality_checked' },
+    34	  order_ready: { track: 'digital', step: 'ready' },
+    35	  item_needs_attention: { track: 'item' },
+    36	} as const satisfies Record<string, EventRule>;
+    37	
+    38	export type EventType = keyof typeof EVENT_RULES;
+    39	export const EVENT_TYPES = Object.keys(EVENT_RULES) as EventType[];
+    40	
+    41	// ---------------------------------------------------------------------------
+    42	// Time zones (SPEC D10)
+    43	// ---------------------------------------------------------------------------
+    44	
+    45	/** The facility's zone: digests go out at its end of day. */
+    46	export const FACILITY_TIME_ZONE = 'America/Chicago';
+    47	
+    48	/**
+    49	 * ASSUMPTION: the data carries no customer time zone. These were assigned by
+    50	 * hand for the work sample. A real build needs a source for this.
+    51	 */
+    52	export const CUSTOMER_TIME_ZONES: Record<string, string> = {
+    53	  cus_77: 'America/New_York',
+    54	  cus_88: 'America/Los_Angeles',
+    55	};
+    56	
+    57	/** Used when a customer has no known zone. Marked as a fallback so support can see it. */
+    58	export const FALLBACK_TIME_ZONE = FACILITY_TIME_ZONE;
+=== src/state.ts
+     1	// Order state: the facts we know about each order, built from events in
+     2	// arrival order. Tracks only move forward (SPEC D1, D2).
+     3	
+     4	import { dedupe, withArrival, type ArrivedEvent, type OrderEvent } from './events.ts';
+     5	import {
+     6	  DIGITAL_STEPS,
+     7	  EVENT_RULES,
+     8	  PHYSICAL_STEPS,
+     9	  type DigitalStep,
+    10	  type EventRule,
+    11	  type PhysicalStep,
+    12	} from './rules.ts';
+    13	
+    14	export interface ItemState {
+    15	  itemId: string;
+    16	  format: string;
+    17	  label: string;
+    18	  status: 'digitized' | 'needs_attention';
+    19	  /** The latest needs-attention reason, kept after the item is digitized. */
+    20	  attentionReason?: string;
+    21	}
+    22	
+    23	export interface OrderState {
+    24	  orderId: string;
+    25	  customerId: string;
+    26	  /** Shared step 0: true once any event has arrived for the order. */
+    27	  received: boolean;
+    28	  physical: PhysicalStep;
+    29	  digital: DigitalStep;
+    30	  /** Items per format, from the latest items_counted. */
+    31	  expected: Record<string, number>;
+    32	  items: Map<string, ItemState>;
+    33	}
+    34	
+    35	export function newOrder(orderId: string, customerId: string): OrderState {
+    36	  return {
+    37	    orderId,
+    38	    customerId,
+    39	    received: false,
+    40	    physical: 'none',
+    41	    digital: 'none',
+    42	    expected: {},
+    43	    items: new Map(),
+    44	  };
+    45	}
+    46	
+    47	/**
+    48	 * Whether the event is behind where the order already is (SPEC D2). Check
+    49	 * this before `applyEvent`: a stale event still updates facts, but nothing
+    50	 * should be sent for it.
+    51	 */
+    52	export function isStale(order: OrderState, event: OrderEvent): boolean {
+    53	  const rule: EventRule = EVENT_RULES[event.type];
+    54	  switch (rule.track) {
+    55	    case 'shared':
+    56	      return order.physical !== 'none' || order.digital !== 'none';
+    57	    case 'physical':
+    58	      return rule.staleFrom !== undefined && atOrPast(PHYSICAL_STEPS, order.physical, rule.staleFrom);
+    59	    case 'digital':
+    60	      return rule.staleFrom !== undefined && atOrPast(DIGITAL_STEPS, order.digital, rule.staleFrom);
+    61	    case 'item':
+    62	      return 'item' in event && order.items.get(event.item.itemId)?.status === 'digitized';
+    63	  }
+    64	}
+    65	
+    66	/** Applies an event's facts to the order. */
+    67	export function applyEvent(order: OrderState, event: OrderEvent): void {
+    68	  if (event.orderId !== order.orderId || event.customerId !== order.customerId) {
+    69	    throw new Error(
+    70	      `${event.eventId}: belongs to ${event.orderId}/${event.customerId}, not ${order.orderId}/${order.customerId}`,
+    71	    );
+    72	  }
+    73	  order.received = true;
+    74	
+    75	  const rule: EventRule = EVENT_RULES[event.type];
+    76	  if (rule.track === 'physical') order.physical = furthest(PHYSICAL_STEPS, order.physical, rule.step);
+    77	  if (rule.track === 'digital') order.digital = furthest(DIGITAL_STEPS, order.digital, rule.step);
+    78	
+    79	  switch (event.type) {
+    80	    case 'items_counted':
+    81	      order.expected = { ...event.counts };
+    82	      break;
+    83	    case 'item_digitized': {
+    84	      const prev = order.items.get(event.item.itemId);
+    85	      order.items.set(event.item.itemId, {
+    86	        ...event.item,
+    87	        label: event.item.label || prev?.label || '',
+    88	        status: 'digitized',
+    89	        ...(prev?.attentionReason ? { attentionReason: prev.attentionReason } : {}),
+    90	      });
+    91	      break;
+    92	    }
+    93	    case 'item_needs_attention': {
+    94	      const prev = order.items.get(event.item.itemId);
+    95	      if (prev?.status === 'digitized') break; // A late alert can't undo a digitized item.
+    96	      order.items.set(event.item.itemId, {
+    97	        ...event.item,
+    98	        label: event.item.label || prev?.label || '',
+    99	        status: 'needs_attention',
+   100	        attentionReason: event.reason,
+   101	      });
+   102	      break;
+   103	    }
+   104	  }
+   105	}
+   106	
+   107	export interface Replayed {
+   108	  orders: Map<string, OrderState>;
+   109	  /** Each unique event in arrival order, with whether it was stale on arrival. */
+   110	  timeline: (ArrivedEvent & { stale: boolean })[];
+   111	  duplicates: ReturnType<typeof dedupe>['duplicates'];
+   112	}
+   113	
+   114	/** Builds every order's state from raw events in file order. */
+   115	export function replayState(events: OrderEvent[]): Replayed {
+   116	  const { unique, duplicates } = dedupe(events);
+   117	  const orders = new Map<string, OrderState>();
+   118	  const timeline: Replayed['timeline'] = [];
+   119	  for (const arrived of withArrival(unique)) {
+   120	    const { event } = arrived;
+   121	    let order = orders.get(event.orderId);
+   122	    if (!order) {
+   123	      order = newOrder(event.orderId, event.customerId);
+   124	      orders.set(event.orderId, order);
+   125	    }
+   126	    const stale = isStale(order, event);
+   127	    applyEvent(order, event);
+   128	    timeline.push({ ...arrived, stale });
+   129	  }
+   130	  return { orders, timeline, duplicates };
+   131	}
+   132	
+   133	/** Number of counted items and how many are digitized. */
+   134	export function progress(order: OrderState): { done: number; total: number } {
+   135	  const total = Object.values(order.expected).reduce((a, b) => a + b, 0);
+   136	  let done = 0;
+   137	  for (const item of order.items.values()) if (item.status === 'digitized') done++;
+   138	  return { done, total };
+   139	}
+   140	
+   141	function atOrPast<S extends string>(steps: readonly S[], current: S, target: S): boolean {
+   142	  return steps.indexOf(current) >= steps.indexOf(target);
+   143	}
+   144	
+   145	function furthest<S extends string>(steps: readonly S[], current: S, next: S): S {
+   146	  return steps.indexOf(next) > steps.indexOf(current) ? next : current;
+   147	}
+=== src/time.ts
+     1	// Time zone helpers built on Intl only (SPEC D10).
+     2	
+     3	import { CUSTOMER_TIME_ZONES, FALLBACK_TIME_ZONE } from './rules.ts';
+     4	
+     5	export interface WallTime {
+     6	  year: number;
+     7	  month: number; // 1-12
+     8	  day: number;
+     9	  hour: number;
+    10	  minute: number;
+    11	  second?: number;
+    12	}
+    13	
+    14	const formatters = new Map<string, Intl.DateTimeFormat>();
+    15	
+    16	function formatter(timeZone: string): Intl.DateTimeFormat {
+    17	  let f = formatters.get(timeZone);
+    18	  if (!f) {
+    19	    f = new Intl.DateTimeFormat('en-US', {
+    20	      timeZone,
+    21	      hourCycle: 'h23',
+    22	      year: 'numeric',
+    23	      month: 'numeric',
+    24	      day: 'numeric',
+    25	      hour: 'numeric',
+    26	      minute: 'numeric',
+    27	      second: 'numeric',
+    28	    });
+    29	    formatters.set(timeZone, f);
+    30	  }
+    31	  return f;
+    32	}
+    33	
+    34	/** The wall-clock time at `instant` in `timeZone`. */
+    35	export function wallTime(instant: number, timeZone: string): Required<WallTime> {
+    36	  const parts: Record<string, number> = {};
+    37	  for (const p of formatter(timeZone).formatToParts(instant)) {
+    38	    if (p.type !== 'literal') parts[p.type] = Number(p.value);
+    39	  }
+    40	  return {
+    41	    year: parts.year!,
+    42	    month: parts.month!,
+    43	    day: parts.day!,
+    44	    hour: parts.hour!,
+    45	    minute: parts.minute!,
+    46	    second: parts.second!,
+    47	  };
+    48	}
+    49	
+    50	/** Minutes the zone is ahead of UTC at `instant` (New York in winter: -300). */
+    51	function offsetMinutes(instant: number, timeZone: string): number {
+    52	  const w = wallTime(instant, timeZone);
+    53	  const asUtc = Date.UTC(w.year, w.month - 1, w.day, w.hour, w.minute, w.second);
+    54	  return Math.round((asUtc - Math.floor(instant / 1000) * 1000) / 60_000);
+    55	}
+    56	
+    57	/**
+    58	 * The instant when the clock in `timeZone` shows `wall`.
+    59	 *
+    60	 * Around DST changes: a wall time skipped by spring-forward is moved forward
+    61	 * by the size of the gap (02:30 → 03:30), and a repeated one resolves to its
+    62	 * first occurrence. The times this system schedules (08:00, 18:00) are never
+    63	 * inside a US transition.
+    64	 */
+    65	export function zonedTimeToUtc(wall: WallTime, timeZone: string): number {
+    66	  const naive = Date.UTC(wall.year, wall.month - 1, wall.day, wall.hour, wall.minute, wall.second ?? 0);
+    67	  const first = naive - offsetMinutes(naive, timeZone) * 60_000;
+    68	  const second = naive - offsetMinutes(first, timeZone) * 60_000;
+    69	  if (first === second) return first;
+    70	  // The offset changes between the two guesses: pick the candidate that
+    71	  // reads back as `wall`, preferring the earlier one.
+    72	  const [early, late] = first < second ? [first, second] : [second, first];
+    73	  return sameWall(early, wall, timeZone) ? early : late;
+    74	}
+    75	
+    76	function sameWall(instant: number, wall: WallTime, timeZone: string): boolean {
+    77	  const w = wallTime(instant, timeZone);
+    78	  return w.year === wall.year && w.month === wall.month && w.day === wall.day &&
+    79	    w.hour === wall.hour && w.minute === wall.minute;
+    80	}
+    81	
+    82	/** The local calendar date at `instant` in `timeZone`, as YYYY-MM-DD. */
+    83	export function localDate(instant: number, timeZone: string): string {
+    84	  const w = wallTime(instant, timeZone);
+    85	  return `${w.year}-${pad(w.month)}-${pad(w.day)}`;
+    86	}
+    87	
+    88	/** The first instant at or after `from` when the clock in `timeZone` shows hour:minute. */
+    89	export function nextLocalTime(from: number, timeZone: string, hour: number, minute = 0): number {
+    90	  const w = wallTime(from, timeZone);
+    91	  for (let addDays = 0; addDays < 3; addDays++) {
+    92	    // Date.UTC rolls the day over month and year ends for us.
+    93	    const d = new Date(Date.UTC(w.year, w.month - 1, w.day + addDays));
+    94	    const candidate = zonedTimeToUtc(
+    95	      { year: d.getUTCFullYear(), month: d.getUTCMonth() + 1, day: d.getUTCDate(), hour, minute },
+    96	      timeZone,
+    97	    );
+    98	    if (candidate >= from) return candidate;
+    99	  }
+   100	  throw new Error(`no ${hour}:${pad(minute)} in ${timeZone} after ${new Date(from).toISOString()}`);
+   101	}
+   102	
+   103	/** A customer's time zone, or the fallback (SPEC D10). */
+   104	export function customerTimeZone(customerId: string): { timeZone: string; fallback: boolean } {
+   105	  const timeZone = CUSTOMER_TIME_ZONES[customerId];
+   106	  return timeZone ? { timeZone, fallback: false } : { timeZone: FALLBACK_TIME_ZONE, fallback: true };
+   107	}
+   108	
+   109	function pad(n: number): string {
+   110	  return String(n).padStart(2, '0');
+   111	}
+=== test/events.test.ts
+     1	import { describe, expect, it } from 'vitest';
+     2	import { dedupe, EventFormatError, parseEvents, withArrival } from '../src/events.ts';
+     3	import { ev, realEvents } from './helpers.ts';
+     4	
+     5	describe('loading events.json', () => {
+     6	  const events = realEvents();
+     7	
+     8	  it('reads all 134 raw events', () => {
+     9	    expect(events).toHaveLength(134);
+    10	  });
+    11	
+    12	  it('keeps 126 unique events and the first copy of each of the 8 duplicate ids', () => {
+    13	    const { unique, duplicates } = dedupe(events);
+    14	    expect(unique).toHaveLength(126);
+    15	    expect(duplicates.map((d) => d.event.eventId)).toEqual([
+    16	      'evt_0004', 'evt_0125', 'evt_0067', 'evt_0078', 'evt_0088', 'evt_0089', 'evt_0093', 'evt_0107',
+    17	    ]);
+    18	    expect(duplicates.every((d) => d.identical)).toBe(true);
+    19	    for (const { event } of duplicates) {
+    20	      expect(unique.filter((e) => e.eventId === event.eventId)).toHaveLength(1);
+    21	    }
+    22	    // The kept copy is the first one in the file.
+    23	    const firstReady = events.findIndex((e) => e.eventId === 'evt_0125');
+    24	    expect(unique).toContain(events[firstReady]);
+    25	  });
+    26	
+    27	  it('gives exactly the 5 late events an arrival later than when they occurred', () => {
+    28	    const arrived = withArrival(dedupe(events).unique);
+    29	    const late = arrived.filter((a) => a.late);
+    30	    expect(late.map((a) => a.event.eventId)).toEqual(['evt_0124', 'evt_0001', 'evt_0080', 'evt_0083', 'evt_0086']);
+    31	    for (const a of arrived) {
+    32	      expect(a.arrivedAt > a.event.occurredAt).toBe(a.late);
+    33	    }
+    34	    // ord_1042's box_received occurred on Dec 1 but arrived after its order_ready on Dec 4.
+    35	    const received = late.find((a) => a.event.eventId === 'evt_0001')!;
+    36	    expect(new Date(received.arrivedAt).toISOString()).toBe('2026-12-04T15:27:00.000Z');
+    37	  });
+    38	
+    39	  it('dedupes before the clock: only the duplicate copy of evt_0067 is out of order', () => {
+    40	    const rawLate = withArrival(events).filter((a) => a.late).map((a) => a.event.eventId);
+    41	    expect(rawLate).toContain('evt_0067');
+    42	    expect(withArrival(dedupe(events).unique).find((a) => a.event.eventId === 'evt_0067')!.late).toBe(false);
+    43	  });
+    44	
+    45	  it('never moves the arrival clock backward', () => {
+    46	    const arrived = withArrival(dedupe(events).unique);
+    47	    for (let i = 1; i < arrived.length; i++) {
+    48	      expect(arrived[i]!.arrivedAt).toBeGreaterThanOrEqual(arrived[i - 1]!.arrivedAt);
+    49	    }
+    50	  });
+    51	});
+    52	
+    53	describe('dedupe', () => {
+    54	  it('flags a reused event_id whose content differs', () => {
+    55	    const a = ev('box_received', '2026-12-01T10:00:00Z', {}, { id: 'x' });
+    56	    const b = ev('order_ready', '2026-12-01T11:00:00Z', {}, { id: 'x' });
+    57	    const { unique, duplicates } = dedupe([a, b]);
+    58	    expect(unique).toEqual([a]);
+    59	    expect(duplicates).toEqual([{ event: b, identical: false }]);
+    60	  });
+    61	});
+    62	
+    63	describe('malformed events', () => {
+    64	  const good = {
+    65	    event_id: 'e1', order_id: 'o1', customer_id: 'c1', type: 'box_received',
+    66	    occurred_at: '2026-12-01T10:00:00Z', data: {},
+    67	  };
+    68	  const parse = (patch: Record<string, unknown>) => () => parseEvents([{ ...good, ...patch }]);
+    69	
+    70	  it('accepts a well-formed event', () => {
+    71	    expect(parse({})()).toHaveLength(1);
+    72	  });
+    73	
+    74	  it.each([
+    75	    [{ event_id: undefined }, /events\[0\]: event_id must be a string/],
+    76	    [{ event_id: '' }, /event_id must not be empty/],
+    77	    [{ occurred_at: 'yesterday' }, /\(e1\): occurred_at is not an ISO 8601 time/],
+    78	    [{ occurred_at: '2026-12-01T10:00:00' }, /occurred_at is not an ISO 8601 time with a zone/],
+    79	    [{ type: 'box_lost' }, /unknown type "box_lost"/],
+    80	    [{ type: 'items_counted', data: {} }, /data.counts must be an object/],
+    81	    [{ type: 'items_counted', data: { counts: { VHS: -1 } } }, /data.counts.VHS must be a whole number/],
+    82	    [{ type: 'item_digitized', data: { format: 'VHS' } }, /data.item_id must be a string/],
+    83	    [{ type: 'item_needs_attention', data: { item_id: 'i', format: 'VHS' } }, /data.reason must be a string/],
+    84	  ])('rejects %o with a clear error', (patch, message) => {
+    85	    expect(parse(patch)).toThrow(EventFormatError);
+    86	    expect(parse(patch)).toThrow(message);
+    87	  });
+    88	
+    89	  it('rejects a file that is not an array', () => {
+    90	    expect(() => parseEvents({})).toThrow('expected a JSON array');
+    91	  });
+    92	});
+=== test/helpers.ts
+     1	import { loadEvents, parseEvents, type OrderEvent } from '../src/events.ts';
+     2	
+     3	export const EVENTS_PATH = new URL('../events.json', import.meta.url);
+     4	
+     5	export function realEvents(): OrderEvent[] {
+     6	  return loadEvents(EVENTS_PATH);
+     7	}
+     8	
+     9	let nextId = 1;
+    10	
+    11	/** Builds a valid synthetic event in the raw file format, then parses it. */
+    12	export function ev(
+    13	  type: string,
+    14	  occurredAt: string,
+    15	  data: Record<string, unknown> = {},
+    16	  ids: { order?: string; customer?: string; id?: string } = {},
+    17	): OrderEvent {
+    18	  const [parsed] = parseEvents([
+    19	    {
+    20	      event_id: ids.id ?? `syn_${nextId++}`,
+    21	      order_id: ids.order ?? 'ord_test',
+    22	      customer_id: ids.customer ?? 'cus_77',
+    23	      type,
+    24	      occurred_at: occurredAt,
+    25	      data,
+    26	    },
+    27	  ]);
+    28	  return parsed!;
+    29	}
+    30	
+    31	export const iso = (ms: number) => new Date(ms).toISOString();
+=== test/state.test.ts
+     1	import { describe, expect, it } from 'vitest';
+     2	import { progress, replayState } from '../src/state.ts';
+     3	import { ev, realEvents } from './helpers.ts';
+     4	
+     5	describe('order state from events.json', () => {
+     6	  const { orders, timeline } = replayState(realEvents());
+     7	  const order = (id: string) => orders.get(id)!;
+     8	  const staleIds = timeline.filter((t) => t.stale).map((t) => t.event.eventId);
+     9	
+    10	  it('builds three orders, with cus_77 owning two of them', () => {
+    11	    expect([...orders.keys()].sort()).toEqual(['ord_1042', 'ord_1043', 'ord_2001']);
+    12	    expect(order('ord_1042').customerId).toBe('cus_77');
+    13	    expect(order('ord_1043').customerId).toBe('cus_77');
+    14	    expect(order('ord_2001').customerId).toBe('cus_88');
+    15	  });
+    16	
+    17	  it('ord_2001: quality checked arriving after ready leaves the digital track at ready', () => {
+    18	    expect(order('ord_2001').digital).toBe('ready');
+    19	    expect(order('ord_2001').physical).toBe('shipped_back');
+    20	  });
+    21	
+    22	  it('ord_1042: box received after counted is stale, and received was already implied', () => {
+    23	    const events = realEvents();
+    24	    const before = replayState(events.slice(0, events.findIndex((e) => e.eventId === 'evt_0002') + 1));
+    25	    expect(before.orders.get('ord_1042')!.received).toBe(true);
+    26	    expect(before.orders.get('ord_1042')!.physical).toBe('counted');
+    27	
+    28	    expect(staleIds).toContain('evt_0001');
+    29	    expect(order('ord_1042').physical).toBe('shipped_back');
+    30	    expect(order('ord_1042').digital).toBe('ready');
+    31	  });
+    32	
+    33	  it('ord_2001: itm_10, digitized after the cutoff but before ready arrived, is not stale', () => {
+    34	    expect(staleIds).not.toContain('evt_0123');
+    35	  });
+    36	
+    37	  it('marks only the late box_received as stale in this data', () => {
+    38	    expect(staleIds).toEqual(['evt_0001']);
+    39	  });
+    40	
+    41	  it('ord_1043: 142 expected, 96 digitized, itm_88 still needs attention', () => {
+    42	    const o = order('ord_1043');
+    43	    expect(o.expected).toEqual({ VHS: 120, '8mm film': 12, photos: 10 });
+    44	    expect(progress(o)).toEqual({ done: 96, total: 142 });
+    45	    expect(o.items.get('itm_88')).toMatchObject({ status: 'needs_attention', attentionReason: 'cannot_play_mold' });
+    46	    expect([...o.items.values()].filter((i) => i.status === 'needs_attention')).toHaveLength(1);
+    47	    expect(o.digital).toBe('digitizing');
+    48	    expect(o.physical).toBe('counted');
+    49	  });
+    50	
+    51	  it('ord_1042 itm_3 "Wedding" goes from needs attention to digitized', () => {
+    52	    const events = realEvents();
+    53	    const attentionAt = events.findIndex((e) => e.eventId === 'evt_0005');
+    54	    const mid = replayState(events.slice(0, attentionAt + 1)).orders.get('ord_1042')!;
+    55	    expect(mid.items.get('itm_3')).toMatchObject({ status: 'needs_attention', label: 'Wedding' });
+    56	
+    57	    expect(order('ord_1042').items.get('itm_3')).toMatchObject({
+    58	      status: 'digitized',
+    59	      label: 'Wedding',
+    60	      attentionReason: 'tape_broken_repairing',
+    61	    });
+    62	    expect(progress(order('ord_1042'))).toEqual({ done: 6, total: 6 });
+    63	  });
+    64	
+    65	  it("tracks cus_77's two orders independently", () => {
+    66	    expect(progress(order('ord_1042'))).toEqual({ done: 6, total: 6 });
+    67	    expect(progress(order('ord_1043'))).toEqual({ done: 96, total: 142 });
+    68	    const ids1042 = new Set(order('ord_1042').items.keys());
+    69	    // Item ids repeat across orders (itm_1 is in both) without mixing.
+    70	    expect(ids1042.has('itm_1') && order('ord_1043').items.has('itm_1')).toBe(true);
+    71	    expect(order('ord_1042').items.get('itm_1')!.label).toBe('Christmas 1994');
+    72	    expect(order('ord_1043').items.get('itm_1')!.label).toBe('');
+    73	  });
+    74	});
+    75	
+    76	describe('order state, synthetic', () => {
+    77	  const d = { item_id: 'itm_1', format: 'VHS', label: '' };
+    78	
+    79	  it('digitizing first implies received, and the physical track stays at none', () => {
+    80	    const { orders, timeline } = replayState([ev('item_digitized', '2026-12-01T10:00:00Z', d)]);
+    81	    const o = orders.get('ord_test')!;
+    82	    expect(o).toMatchObject({ received: true, physical: 'none', digital: 'digitizing' });
+    83	    expect(timeline[0]!.stale).toBe(false);
+    84	  });
+    85	
+    86	  it('box received after digitizing (no counted) is stale', () => {
+    87	    const { timeline } = replayState([
+    88	      ev('item_digitized', '2026-12-01T10:00:00Z', d),
+    89	      ev('box_received', '2026-12-01T09:00:00Z'),
+    90	    ]);
+    91	    expect(timeline.map((t) => t.stale)).toEqual([false, true]);
+    92	  });
+    93	
+    94	  it('box received first is not stale', () => {
+    95	    const { timeline } = replayState([ev('box_received', '2026-12-01T09:00:00Z')]);
+    96	    expect(timeline[0]!.stale).toBe(false);
+    97	  });
+    98	
+    99	  it('tracks are independent: shipped back does not make ready stale, and vice versa', () => {
+   100	    const { orders, timeline } = replayState([
+   101	      ev('box_shipped_back', '2026-12-01T10:00:00Z'),
+   102	      ev('order_ready', '2026-12-01T11:00:00Z'),
+   103	    ]);
+   104	    expect(timeline.map((t) => t.stale)).toEqual([false, false]);
+   105	    expect(orders.get('ord_test')).toMatchObject({ physical: 'shipped_back', digital: 'ready' });
+   106	  });
+   107	
+   108	  it('counted after shipped back is stale; digitized after ready is stale but still counts as digitized', () => {
+   109	    const { orders, timeline } = replayState([
+   110	      ev('box_shipped_back', '2026-12-01T10:00:00Z'),
+   111	      ev('items_counted', '2026-12-01T09:00:00Z', { counts: { VHS: 1 } }),
+   112	      ev('order_ready', '2026-12-01T11:00:00Z'),
+   113	      ev('item_digitized', '2026-12-01T10:30:00Z', d),
+   114	    ]);
+   115	    expect(timeline.map((t) => t.stale)).toEqual([false, true, false, true]);
+   116	    const o = orders.get('ord_test')!;
+   117	    expect(o.physical).toBe('shipped_back');
+   118	    expect(progress(o)).toEqual({ done: 1, total: 1 });
+   119	  });
+   120	
+   121	  it('needs attention after the item is digitized is stale and does not undo it', () => {
+   122	    const { orders, timeline } = replayState([
+   123	      ev('item_digitized', '2026-12-01T10:00:00Z', d),
+   124	      ev('item_needs_attention', '2026-12-01T09:00:00Z', { ...d, reason: 'cannot_play_mold' }),
+   125	    ]);
+   126	    expect(timeline.map((t) => t.stale)).toEqual([false, true]);
+   127	    expect(orders.get('ord_test')!.items.get('itm_1')!.status).toBe('digitized');
+   128	  });
+   129	
+   130	  it('keeps a label from an earlier event when a later one has none', () => {
+   131	    const { orders } = replayState([
+   132	      ev('item_needs_attention', '2026-12-01T09:00:00Z', { ...d, label: 'Wedding', reason: 'x' }),
+   133	      ev('item_digitized', '2026-12-01T10:00:00Z', d),
+   134	    ]);
+   135	    expect(orders.get('ord_test')!.items.get('itm_1')!.label).toBe('Wedding');
+   136	  });
+   137	
+   138	  it('rejects an order that changes customer', () => {
+   139	    expect(() =>
+   140	      replayState([
+   141	        ev('box_received', '2026-12-01T09:00:00Z', {}, { customer: 'cus_77' }),
+   142	        ev('order_ready', '2026-12-01T10:00:00Z', {}, { customer: 'cus_88' }),
+   143	      ]),
+   144	    ).toThrow(/belongs to ord_test\/cus_88, not ord_test\/cus_77/);
+   145	  });
+   146	});
+=== test/time.test.ts
+     1	import { describe, expect, it } from 'vitest';
+     2	import { customerTimeZone, localDate, nextLocalTime, wallTime, zonedTimeToUtc } from '../src/time.ts';
+     3	import { iso } from './helpers.ts';
+     4	
+     5	const NY = 'America/New_York';
+     6	const CHI = 'America/Chicago';
+     7	const at = (s: string) => Date.parse(s);
+     8	const wall = (date: string, hour: number, minute = 0) => {
+     9	  const [year, month, day] = date.split('-').map(Number) as [number, number, number];
+    10	  return { year, month, day, hour, minute };
+    11	};
+    12	
+    13	describe('zonedTimeToUtc', () => {
+    14	  it('8am New York is 13:00Z in December and 12:00Z in July', () => {
+    15	    expect(iso(zonedTimeToUtc(wall('2026-12-03', 8), NY))).toBe('2026-12-03T13:00:00.000Z');
+    16	    expect(iso(zonedTimeToUtc(wall('2026-07-03', 8), NY))).toBe('2026-07-03T12:00:00.000Z');
+    17	  });
+    18	
+    19	  it('6pm Chicago in December is 00:00Z the next day', () => {
+    20	    expect(iso(zonedTimeToUtc(wall('2026-12-03', 18), CHI))).toBe('2026-12-04T00:00:00.000Z');
+    21	  });
+    22	
+    23	  it('handles the March DST change (Sunday 2026-03-08)', () => {
+    24	    expect(iso(zonedTimeToUtc(wall('2026-03-07', 8), NY))).toBe('2026-03-07T13:00:00.000Z');
+    25	    expect(iso(zonedTimeToUtc(wall('2026-03-08', 8), NY))).toBe('2026-03-08T12:00:00.000Z');
+    26	    expect(iso(zonedTimeToUtc(wall('2026-03-07', 18), CHI))).toBe('2026-03-08T00:00:00.000Z');
+    27	    expect(iso(zonedTimeToUtc(wall('2026-03-08', 18), CHI))).toBe('2026-03-08T23:00:00.000Z');
+    28	  });
+    29	
+    30	  it('handles the November DST change (Sunday 2026-11-01)', () => {
+    31	    expect(iso(zonedTimeToUtc(wall('2026-10-31', 8), NY))).toBe('2026-10-31T12:00:00.000Z');
+    32	    expect(iso(zonedTimeToUtc(wall('2026-11-01', 8), NY))).toBe('2026-11-01T13:00:00.000Z');
+    33	    expect(iso(zonedTimeToUtc(wall('2026-10-31', 18), CHI))).toBe('2026-10-31T23:00:00.000Z');
+    34	    expect(iso(zonedTimeToUtc(wall('2026-11-01', 18), CHI))).toBe('2026-11-02T00:00:00.000Z');
+    35	  });
+    36	
+    37	  it('round-trips every hour of both DST days, apart from the skipped hour', () => {
+    38	    for (const date of ['2026-03-08', '2026-11-01']) {
+    39	      for (let hour = 0; hour < 24; hour++) {
+    40	        if (date === '2026-03-08' && hour === 2) continue;
+    41	        const back = wallTime(zonedTimeToUtc(wall(date, hour, 30), NY), NY);
+    42	        expect(`${localDate(zonedTimeToUtc(wall(date, hour, 30), NY), NY)} ${back.hour}:${back.minute}`)
+    43	          .toBe(`${date} ${hour}:30`);
+    44	      }
+    45	    }
+    46	  });
+    47	
+    48	  it('moves a skipped wall time forward and picks the first of a repeated one', () => {
+    49	    expect(iso(zonedTimeToUtc(wall('2026-03-08', 2, 30), NY))).toBe('2026-03-08T07:30:00.000Z'); // 03:30 EDT
+    50	    expect(iso(zonedTimeToUtc(wall('2026-11-01', 1, 30), NY))).toBe('2026-11-01T05:30:00.000Z'); // 01:30 EDT
+    51	  });
+    52	});
+    53	
+    54	describe('local dates and next local time', () => {
+    55	  it('the Wedding alert (04:12Z) is still the evening of Dec 2 in New York', () => {
+    56	    const t = at('2026-12-03T04:12:40Z');
+    57	    expect(localDate(t, NY)).toBe('2026-12-02');
+    58	    expect(wallTime(t, NY)).toMatchObject({ hour: 23, minute: 12 });
+    59	  });
+    60	
+    61	  it('next 8am New York after the Wedding alert is 2026-12-03T13:00Z', () => {
+    62	    expect(iso(nextLocalTime(at('2026-12-03T04:12:40Z'), NY, 8))).toBe('2026-12-03T13:00:00.000Z');
+    63	  });
+    64	
+    65	  it('next 8am after 21:31 New York is the following morning', () => {
+    66	    expect(iso(nextLocalTime(at('2026-12-05T02:31:09Z'), NY, 8))).toBe('2026-12-05T13:00:00.000Z');
+    67	  });
+    68	
+    69	  it('returns the same instant when it is exactly the target time', () => {
+    70	    expect(iso(nextLocalTime(at('2026-12-04T00:00:00Z'), CHI, 18))).toBe('2026-12-04T00:00:00.000Z');
+    71	  });
+    72	
+    73	  it('rolls over month and year ends', () => {
+    74	    expect(iso(nextLocalTime(at('2026-12-31T23:59:00Z'), NY, 8))).toBe('2027-01-01T13:00:00.000Z');
+    75	    expect(iso(nextLocalTime(at('2026-12-01T01:00:00Z'), CHI, 18))).toBe('2026-12-02T00:00:00.000Z');
+    76	  });
+    77	});
+    78	
+    79	describe('customer time zones', () => {
+    80	  it('uses the assigned zones for cus_77 and cus_88', () => {
+    81	    expect(customerTimeZone('cus_77')).toEqual({ timeZone: NY, fallback: false });
+    82	    expect(customerTimeZone('cus_88')).toEqual({ timeZone: 'America/Los_Angeles', fallback: false });
+    83	  });
+    84	
+    85	  it('falls back to Chicago, flagged, for an unknown customer', () => {
+    86	    expect(customerTimeZone('cus_999')).toEqual({ timeZone: CHI, fallback: true });
+    87	  });
+    88	});
+=== package.json
+     1	{
+     2	  "name": "legacybox-order-updates",
+     3	  "private": true,
+     4	  "type": "module",
+     5	  "engines": {
+     6	    "node": ">=22.18"
+     7	  },
+     8	  "scripts": {
+     9	    "test": "tsc --noEmit && vitest run",
+    10	    "typecheck": "tsc --noEmit"
+    11	  },
+    12	  "devDependencies": {
+    13	    "@types/node": "^26.6.12",
+    14	    "typescript": "^7.0.2",
+    15	    "vitest": "^5.1.2"
+    16	  }
+    17	}
+=== tsconfig.json
+     1	{
+     2	  "compilerOptions": {
+     3	    "target": "es2023",
+     4	    "module": "nodenext",
+     5	    "moduleResolution": "nodenext",
+     6	    "strict": true,
+     7	    "noUncheckedIndexedAccess": true,
+     8	    "noEmit": true,
+     9	    "allowImportingTsExtensions": true,
+    10	    "erasableSyntaxOnly": true,
+    11	    "verbatimModuleSyntax": true,
+    12	    "skipLibCheck": true,
+    13	    "types": ["node"]
+    14	  },
+    15	  "include": ["src", "test"]
+    16	}
+=== .gitignore
+     1	node_modules/
+     2	out/

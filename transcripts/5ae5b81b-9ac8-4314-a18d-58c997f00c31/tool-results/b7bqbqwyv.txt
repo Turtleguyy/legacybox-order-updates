@@ -1,0 +1,472 @@
+# SPEC: Order progress updates
+
+Built from BRIEF.md. This spec covers the piece that decides what a family hears about their order, and when. It replays `events.json`, applies the rules, writes emails as HTML files plus a sent log, and is tested with `npm test`.
+
+## Decisions on top of the brief
+
+| #   | Decision                                                                                                                                                                                                                                                                                                    |
+| --- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| D1  | **Received, then two tracks.** "Received" is the first step of both tracks. After it, _physical_ (counted → shipped back) and _digital_ (digitizing → quality checked → ready) move independently. Stale checks only compare steps on the same track, so received is behind any later step on either track. |
+| D2  | **Stale = behind the track.** An update is dropped if its track has already reached a later step. A late "box received" after counted _or_ digitizing is dropped. "Ready" after "shipped back" is still sent, because they're on different tracks. This changes the brief's "shipped before ready" example. |
+| D3  | **Overnight = 21:00–08:00 customer-local**, judged at _arrival_ time. Bad news that arrives overnight is held until 08:00 local.                                                                                                                                                                            |
+| D4  | **At release, check again.** At 08:00 a held needs-attention email is dropped if the item has been digitized (`resolved`), or if a ready email that names the item has already gone out (`covered_by_ready`). Otherwise it's sent. Ready on its own doesn't resolve an item, so an alert that arrives after the ready email is still sent. |
+| D5  | **Digest window** runs from the previous 18:00 America/Chicago cutoff (exclusive) to this one (inclusive), by arrival time. An event exactly at the cutoff counts toward that cutoff's digest. A digest is sent only if a non-stale digest event (counted, digitized) arrived in the window.                |
+| D6  | **No digitizing news after ready.** This follows from D2: once the digital track is at ready, `item_digitized` is stale. So an order that's ready gets no further digests unless a physical digest event arrives, and none ever does in practice.                                                           |
+| D7  | **Unresolved problems aren't repeated.** The needs-attention email is the only message about a problem. Digests show a neutral count ("1 we're looking after"). When an item whose needs-attention email _was sent_ is digitized, that day's digest says so by name ("Good news: _Wedding_ is done").       |
+| D8  | **One counted unit = one item.** Unlabeled items fall back to format nouns (singular and plural) from the rules file, with "item/items" for unknown formats.                                                                                                                                                |
+| D9  | **Clock.** Arrival time = the latest `occurred_at` seen so far in file order. A timer fires once the clock moves past its time. At the end of the input, timers fire up to `--until`. If `--until` isn't given, they fire up to the first 6pm Chicago cutoff at or after the last arrival, so the final digest goes out (and any alert held from the night before is released).  |
+| D10 | **Time zones (assumption).** cus_77 = America/New_York, cus_88 = America/Los_Angeles. An unknown customer falls back to America/Chicago and is marked in the sent log. Time zones are handled with `Intl` only, plus a small wall-clock → UTC helper.                                                       |
+| D11 | **Feature flags** `digest`, `needsAttention` and `immediate` are booleans in the rules config, all on. An update blocked by a flag goes in the log as dropped (`flag_off`). The "couldn't recover" section of the ready email is attention content, so it's included only when `needsAttention` is on. When that flag is off, support reaches out directly. There's no per-customer stop setting yet. |
+| D12 | **Output.** Every email sent, immediate or digest, is rendered to `out/emails/*.html`. `out/sent-log.json` lists every decision: sent, held, or dropped, with the reason.                                                                                                                                   |
+| D13 | **Ready names unrecovered items.** When the digital track reaches ready, any item still marked needs attention is treated as couldn't be recovered (an assumption, listed as an open question in the brief). The ready email names each one by label, or by fallback ("1 VHS tape"), with the same warm "Reply or call us so we can help." It names them whether or not an alert was sent before. |
+
+## Rules table
+
+All of this lives in `src/rules.ts` as data, along with the config: time zones, digest time, overnight window, format nouns, reason copy and flags. The engine decides from those rule fields (send kind, flag, hold, stale steps) and never by event name; it branches on the email kind only to build the message.
+
+| Event type              | Track · step | Kind                           | Flag           | Dropped when (besides duplicate `event_id`)           | Dedupe key                      |
+| ----------------------- | ------------ | ------------------------------ | -------------- | ----------------------------------------------------- | ------------------------------- |
+| `box_received`          | shared · 0   | immediate                      | immediate      | either track past received                            | `received:{order}`              |
+| `items_counted`         | physical · 1 | digest                         | digest         | physical track ≥ shipped back                         | (digest)                        |
+| `box_shipped_back`      | physical · 2 | immediate                      | immediate      | already sent                                          | `shipped:{order}`               |
+| `item_digitized`        | digital · 1  | digest                         | digest         | digital track ≥ ready, or item already digitized      | (digest)                        |
+| `order_quality_checked` | digital · 2  | never                          | —              | always (internal)                                     | —                               |
+| `order_ready`           | digital · 3  | immediate                      | immediate      | already sent                                          | `ready:{order}`                 |
+| `item_needs_attention`  | item-level   | immediate, held overnight (D3) | needsAttention | at send time: item digitized, or already named in a sent ready email | `attention:{order}:{item}`      |
+| _digest_                | —            | daily, 18:00 Chicago           | digest         | no non-stale digest event in window                   | `digest:{order}:{chicago-date}` |
+
+Every send records its dedupe key. A second send with the same key is impossible ("never the same update twice").
+
+## Order state model
+
+```
+OrderState {
+  orderId, customerId
+  received: boolean                                        // shared step 0, set by any event
+  physical: none | counted | shipped_back                 // only moves forward
+  digital:  none | digitizing | quality_checked | ready   // only moves forward
+  expected: { [format]: count }                           // from items_counted
+  items: { [itemId]: { format, label, status: digitized | needs_attention,
+                       attentionReason? } }
+}
+// Facts (OrderState) are kept apart from what the family has been told (Engine.notified),
+// so the facts can be rebuilt from events without replaying sends.
+// Slice 3 adds per-order digest state: what changed since the last cutoff.
+Engine { clock (arrival), seenEventIds, orders, timers (sorted by time),
+         notified: per order { sentKeys, namedInReady, attentionSent }, decisions }
+```
+
+- **Tracks never move backward.** A late or out-of-order event that's behind its track updates facts (labels, item status) but sends nothing.
+- **Tracker display:** a step counts as done if its track has reached it or a later step (implied, never backfilled as a send). Received counts as done once any event has arrived for the order. Quality checked is never shown.
+- **Replay loop, per event in file order:**
+  1. Skip if `event_id` has been seen.
+  2. Advance the clock to `max(clock, occurred_at)`.
+  3. Fire every timer with time < clock, in time order.
+  4. Apply the event to state.
+  5. Evaluate the rules.
+
+**Expected outcome on events.json:**
+
+| Order             | Immediate (sent at, UTC)                                                                                      | Digests (Chicago date: done/total)                                                       |
+| ----------------- | ------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| ord_2001 (cus_88) | received 11-30 16:45 · ready 12-02 15:10 · shipped 12-03 17:30                                                | 11-30: 0/10 · 12-01: 9/10 · _(12-02 none: itm_10 stale after ready)_                     |
+| ord_1042 (cus_77) | attention "Wedding" held → 12-03 13:00 · ready 12-04 14:30 · shipped 12-05 16:00 · _received dropped (stale)_ | 12-01: 0/6 · 12-02: 5/6 · 12-03: 6/6 + "Good news: Wedding"                              |
+| ord_1043 (cus_77) | received 12-03 14:00 · attention itm_88 held → 12-05 13:00                                                    | 12-03: 0/142 · 12-04: 40/142 · 12-05: 78/142, 1 looked after · 12-06: 96/142 (end flush) |
+
+That's 9 digests and 8 immediate emails, and cus_77 gets two digests on 12-03 with distinct subjects.
+
+## Layout and commands
+
+`src/{events,time,state,rules,engine,cli}.ts`, `src/render/{immediate,digest,layout}.ts`, `test/*.test.ts`.
+Dependencies: `typescript`, `vitest`, `@types/node`. The CLI runs with Node's built-in TypeScript support (Node ≥ 22.18), so `tsx` isn't needed.
+`npm test` runs all tests. `npm run emails -- [--until ISO]` writes `out/`.
+
+## Slices
+
+### Slice 1: read, dedupe, state
+
+Covers loading and validating the events, dedupe, the arrival clock, the two-track reducer, the time zone helpers, and the customer time zone map.
+
+Tests:
+
+- Loads 134 raw events, of which 126 are unique. Each of the 8 duplicate IDs is kept once (the first occurrence).
+- The arrival clock gives exactly the 5 late events (evt_0124, evt_0001, evt_0080, evt_0083, evt_0086) an arrival later than their `occurred_at`. (evt_0067 looks late only in its duplicate copy, which dedupe removes first.)
+- ord_2001: quality checked after ready leaves the digital track at ready.
+- ord_1042: box received after counted marks the event stale, and received is already set by the counted event.
+- _Synthetic:_ the first event is `item_digitized` → received is implied, and the physical track stays at none.
+- ord_1043: 142 expected items, 96 digitized at the end, itm_88 still needs attention.
+- ord_1042 itm_3 goes from needs attention to digitized.
+- _Synthetic:_ a second `item_digitized` for an item that's already digitized (new `event_id`) is stale and doesn't change progress.
+- cus_77's two orders are tracked independently, with no shared counts.
+- Time zones: 08:00 New York → 13:00Z in December and 12:00Z in July. 18:00 Chicago → 00:00Z the next day in December. Correct around the March and November DST changes. Unknown customer → Chicago, with a flag set.
+- Malformed event (missing `event_id` or a bad date) → clear error.
+
+### Slice 2: rules and immediate updates
+
+Covers `rules.ts`, the engine loop with timers, the overnight hold and recheck, flags, the HTML for immediate emails, and the sent log.
+
+Tests:
+
+- The immediate sends on events.json match the outcome table exactly, including send times.
+- The duplicate `order_ready` (evt_0125) → one email.
+- ord_1042's late `box_received` → dropped as `stale`, never sent.
+- Quality checked → never sent.
+- Wedding: arrives 23:12 New York → held → sent at 2026-12-03T13:00Z. Moldy tape: arrives 21:31 New York → held → sent at 2026-12-05T13:00Z.
+- _Synthetic:_ held, then the item is digitized before 08:00 → dropped (`resolved`).
+- _Synthetic:_ held, then the order is ready before 08:00 → the ready email names the item and the held alert is dropped (`covered_by_ready`). The family gets exactly one message about that item.
+- _Synthetic:_ needs attention arrives after the ready email was sent → the alert is sent, because the item wasn't named and the problem is still true.
+- _Synthetic:_ overnight boundaries. 20:59 local → sent immediately. 21:00 and 07:59 → held. 08:00 → sent immediately.
+- _Synthetic (D2):_ shipped back arrives before ready → both are sent. Counted after shipped back → stale. Box received after digitizing (no counted) → stale.
+- Flags: turning off each flag drops only its kind (`flag_off`) and leaves the others unchanged.
+- No dedupe key appears twice among sends.
+- The needs-attention email contains the label (or fallback), the reason copy and "Reply or call us so we can help."
+- ord_1042's ready email has no "couldn't recover" section (Wedding was digitized before ready).
+- _Synthetic:_ ready with one unresolved item whose alert was already sent → the ready email names it (label, or fallback when it has no label), and no second alert is sent.
+- _Synthetic:_ the same, with `needsAttention` off → the ready email has no "couldn't recover" section, and the ready email is otherwise identical.
+
+### Slice 3: digest HTML
+
+Covers digest windows and cutoff timers, the end-of-input flush and `--until`, digest content (tracker, progress, today's items, attention count, good news), and the CLI that writes files.
+
+Tests:
+
+- Exactly the 9 digests in the outcome table (order, Chicago date, done/total).
+- At most one digest per order per Chicago day.
+- No digest on days with only non-digest events (ord_1042 on 12-04 and 12-05).
+- No ord_2001 digest on 12-02 (digitizing stale after ready).
+- An event exactly at the cutoff counts toward that digest. One a second later counts toward the next.
+- The ord_1043 12-06 digest is produced only by the end flush. With `--until 2026-12-06T12:00Z`, it doesn't go out.
+- Fallback labels: "8 VHS tapes and 1 MiniDV tape", "1 VHS tape", and an unknown format → "items". Labeled items are listed by name.
+- Labels are HTML-escaped ("Beach '91", "Dad's films").
+- The tracker shows received as done for ord_1042 (implied by counted) and never shows quality checked.
+- _Synthetic:_ an order with digitizing but no physical event shows received as done and counted as not done.
+- "Good news: Wedding" appears on ord_1042 12-03. No good-news line appears if the attention email was never sent.
+- ord_1043 12-05 and 12-06 show "1 we're looking after" without repeating the reason.
+- The two cus_77 digests on 12-03 have different subjects.
+- With the `digest` flag off → no digests, and the immediate emails are unchanged.
+- The CLI writes one HTML file per send and a `sent-log.json` that matches the engine's output.
+import { readFileSync } from 'node:fs';
+import { EVENT_RULES, type EventType } from './rules.ts';
+
+export interface ItemData {
+  itemId: string;
+  format: string;
+  /** Empty when the family didn't label the item. */
+  label: string;
+}
+
+interface Base {
+  eventId: string;
+  orderId: string;
+  customerId: string;
+  /** Milliseconds since the epoch. */
+  occurredAt: number;
+}
+
+export type OrderEvent = Base &
+  (
+    | { type: 'box_received' | 'box_shipped_back' | 'order_quality_checked' | 'order_ready' }
+    | { type: 'items_counted'; counts: Record<string, number> }
+    | { type: 'item_digitized'; item: ItemData }
+    | { type: 'item_needs_attention'; item: ItemData; reason: string }
+  );
+
+/** An event as the system first saw it. */
+export interface ArrivedEvent {
+  event: OrderEvent;
+  /** The latest `occurredAt` seen so far, this event included (SPEC D9). */
+  arrivedAt: number;
+  /** True when the event occurred before something already seen. */
+  late: boolean;
+}
+
+export class EventFormatError extends Error {}
+
+export function loadEvents(path: string | URL): OrderEvent[] {
+  return parseEvents(JSON.parse(readFileSync(path, 'utf8')));
+}
+
+export function parseEvents(json: unknown): OrderEvent[] {
+  if (!Array.isArray(json)) throw new EventFormatError('events: expected a JSON array');
+  return json.map((raw, i) => parseEvent(raw, i));
+}
+
+function parseEvent(raw: unknown, index: number): OrderEvent {
+  const id = isRecord(raw) && typeof raw.event_id === 'string' ? raw.event_id : undefined;
+  const fail = (problem: string): never => {
+    throw new EventFormatError(`events[${index}]${id ? ` (${id})` : ''}: ${problem}`);
+  };
+  if (!isRecord(raw)) return fail('expected an object');
+
+  const str = (obj: Record<string, unknown>, key: string, where = ''): string => {
+    const v = obj[key];
+    if (typeof v !== 'string') return fail(`${where}${key} must be a string`);
+    return v;
+  };
+  const nonEmpty = (obj: Record<string, unknown>, key: string, where = ''): string => {
+    const v = str(obj, key, where);
+    if (v === '') return fail(`${where}${key} must not be empty`);
+    return v;
+  };
+
+  const occurredAtText = nonEmpty(raw, 'occurred_at');
+  const occurredAt = Date.parse(occurredAtText);
+  // Require an explicit zone so the instant is unambiguous.
+  if (Number.isNaN(occurredAt) || !/(Z|[+-]\d\d:\d\d)$/.test(occurredAtText)) {
+    fail(`occurred_at is not an ISO 8601 time with a zone: ${JSON.stringify(occurredAtText)}`);
+  }
+
+  const type = nonEmpty(raw, 'type');
+  if (!Object.hasOwn(EVENT_RULES, type)) fail(`unknown type ${JSON.stringify(type)}`);
+  const data = raw.data ?? {};
+  if (!isRecord(data)) return fail('data must be an object');
+
+  const base: Base = {
+    eventId: nonEmpty(raw, 'event_id'),
+    orderId: nonEmpty(raw, 'order_id'),
+    customerId: nonEmpty(raw, 'customer_id'),
+     1	import { describe, expect, it } from 'vitest';
+     2	import { isOvernight, run, type Decision, type RunOptions } from '../src/engine.ts';
+     3	import type { OrderEvent } from '../src/events.ts';
+     4	import { ev, realEvents } from './helpers.ts';
+     5	
+     6	const brief = (d: Decision, withEvent = true) =>
+     7	  [d.at, d.outcome, d.reason, d.orderId, d.email, withEvent && d.eventId].filter(Boolean).join(' ');
+     8	const sends = (r: ReturnType<typeof run>) => r.sent.map((d) => `${d.at} ${d.orderId} ${d.email}`);
+     9	const byEvent = (r: ReturnType<typeof run>, id: string) => r.decisions.filter((d) => d.eventId === id).map((d) => brief(d));
+    10	
+    11	describe('immediate updates on events.json', () => {
+    12	  const r = run(realEvents());
+    13	
+    14	  it('sends exactly the 8 immediate emails in the spec, at the right times', () => {
+    15	    expect(sends(r)).toEqual([
+    16	      '2026-11-30T16:45:00.000Z ord_2001 received',
+    17	      '2026-12-02T15:10:00.000Z ord_2001 ready',
+    18	      '2026-12-03T13:00:00.000Z ord_1042 attention',
+    19	      '2026-12-03T14:00:12.000Z ord_1043 received',
+    20	      '2026-12-03T17:30:00.000Z ord_2001 shipped',
+    21	      '2026-12-04T14:30:00.000Z ord_1042 ready',
+    22	      '2026-12-05T13:00:00.000Z ord_1043 attention',
+    23	      '2026-12-05T16:00:00.000Z ord_1042 shipped',
+    24	    ]);
+    25	  });
+    26	
+    27	  it('sends one ready email for ord_2001 despite the duplicate evt_0125', () => {
+    28	    expect(byEvent(r, 'evt_0125')).toEqual([
+    29	      '2026-12-02T15:10:00.000Z sent ord_2001 ready evt_0125',
+    30	      '2026-12-02T15:10:00.000Z dropped duplicate ord_2001 evt_0125',
+    31	    ]);
+    32	  });
+    33	
+    34	  it('logs every duplicate as dropped', () => {
+    35	    expect(r.decisions.filter((d) => d.reason === 'duplicate')).toHaveLength(8);
+    36	  });
+    37	
+    38	  it("never sends ord_1042's late box_received (stale)", () => {
+    39	    expect(byEvent(r, 'evt_0001')).toEqual(['2026-12-04T15:27:00.000Z dropped stale ord_1042 received evt_0001']);
+    40	  });
+    41	
+    42	  it('never sends quality checked', () => {
+    43	    expect(byEvent(r, 'evt_0124')).toEqual(['2026-12-02T19:04:00.000Z dropped internal ord_2001 evt_0124']);
+    44	    expect(byEvent(r, 'evt_0010')).toEqual(['2026-12-04T13:00:00.000Z dropped internal ord_1042 evt_0010']);
+    45	  });
+    46	
+    47	  it('holds the Wedding alert (23:12 New York) until 8am, then sends it', () => {
+    48	    expect(byEvent(r, 'evt_0005')).toEqual([
+    49	      '2026-12-03T04:12:40.000Z held overnight ord_1042 attention evt_0005',
+    50	      '2026-12-03T13:00:00.000Z sent ord_1042 attention evt_0005',
+    51	    ]);
+    52	    expect(r.decisions.find((d) => d.eventId === 'evt_0005' && d.outcome === 'held')!.releaseAt)
+    53	      .toBe('2026-12-03T13:00:00.000Z');
+    54	  });
+    55	
+    56	  it('holds the moldy tape alert (21:31 New York) until 8am, then sends it', () => {
+    57	    expect(byEvent(r, 'evt_0111')).toEqual([
+    58	      '2026-12-05T02:31:09.000Z held overnight ord_1043 attention evt_0111',
+    59	      '2026-12-05T13:00:00.000Z sent ord_1043 attention evt_0111',
+    60	    ]);
+    61	  });
+    62	
+    63	  it("ord_1042's ready email names nothing as unrecovered (Wedding was digitized first)", () => {
+    64	    const ready = r.sent.find((d) => d.orderId === 'ord_1042' && d.email === 'ready')!;
+    65	    expect(ready.message).toMatchObject({ email: 'ready', unrecovered: [] });
+    66	  });
+    67	
+    68	  it('never sends the same dedupe key twice', () => {
+    69	    const keys = r.sent.map((d) => d.key);
+    70	    expect(new Set(keys).size).toBe(keys.length);
+    71	  });
+    72	
+    73	  it('uses no time zone fallbacks for the two known customers', () => {
+    74	    expect(r.decisions.some((d) => d.timeZoneFallback)).toBe(false);
+    75	  });
+    76	});
+    77	
+    78	// --- Synthetic orders --------------------------------------------------------
+    79	// cus_77 is in New York. In December, New York is UTC-5.
+    80	
+    81	const item = { item_id: 'itm_9', format: 'VHS', label: '' };
+    82	const counted = (at: string) => ev('items_counted', at, { counts: { VHS: 2 } });
+    83	const attention = (at: string, data: Record<string, unknown> = {}) =>
+    84	  ev('item_needs_attention', at, { ...item, reason: 'cannot_play_mold', ...data });
+    85	const digitized = (at: string) => ev('item_digitized', at, item);
+    86	const ready = (at: string) => ev('order_ready', at);
+    87	const tick = (at: string) => ev('box_received', at, {}, { order: 'ord_clock' }); // advances the clock only
+    88	
+    89	const runSyn = (events: OrderEvent[], options?: RunOptions) => run(events, options);
+    90	const ofOrder = (r: ReturnType<typeof run>) =>
+    91	  r.decisions.filter((d) => d.orderId === 'ord_test').map((d) => brief(d, false));
+    92	
+    93	describe('overnight hold and recheck (synthetic)', () => {
+    94	  it('drops a held alert when the item is digitized before 8am', () => {
+    95	    const r = runSyn([
+    96	      counted('2026-12-08T15:00:00Z'),
+    97	      attention('2026-12-09T03:00:00Z'), // 22:00 NY
+    98	      digitized('2026-12-09T11:00:00Z'), // 06:00 NY
+    99	      tick('2026-12-09T14:00:00Z'),
+   100	    ]);
+   101	    expect(ofOrder(r).filter((l) => l.includes('attention'))).toEqual([
+   102	      expect.stringMatching(/^2026-12-09T03:00:00.000Z held overnight/),
+   103	      expect.stringMatching(/^2026-12-09T13:00:00.000Z dropped resolved ord_test attention/),
+   104	    ]);
+   105	  });
+   106	
+   107	  it('drops a held alert when the ready email already named the item, so the family hears once', () => {
+   108	    const r = runSyn([
+   109	      counted('2026-12-08T15:00:00Z'),
+   110	      attention('2026-12-09T03:00:00Z', { label: 'Graduation' }), // 22:00 NY
+   111	      ready('2026-12-09T11:00:00Z'), // 06:00 NY
+   112	      tick('2026-12-09T14:00:00Z'),
+   113	    ]);
+   114	    const lines = ofOrder(r);
+   115	    expect(lines).toContain('2026-12-09T11:00:00.000Z sent ord_test ready');
+   116	    expect(lines.find((l) => l.includes('13:00'))).toMatch(/dropped covered_by_ready ord_test attention/);
+   117	    const readyMsg = r.sent.find((d) => d.email === 'ready')!.message;
+   118	    expect(readyMsg).toMatchObject({ unrecovered: [{ itemId: 'itm_9', label: 'Graduation' }] });
+   119	    const mentions = r.sent.filter((d) => JSON.stringify(d.message).includes('itm_9'));
+   120	    expect(mentions).toHaveLength(1);
+   121	  });
+   122	
+   123	  it('sends an alert that arrives after the ready email (not named, still true)', () => {
+   124	    const r = runSyn([counted('2026-12-08T15:00:00Z'), ready('2026-12-09T15:00:00Z'), attention('2026-12-09T16:00:00Z')]);
+   125	    expect(r.sent.map((d) => d.email)).toEqual(['ready', 'attention']);
+   126	    expect(r.sent[0]!.message).toMatchObject({ unrecovered: [] });
+   127	  });
+   128	
+   129	  it('names an unresolved item in the ready email without sending a second alert', () => {
+   130	    const r = runSyn([
+   131	      counted('2026-12-08T15:00:00Z'),
+   132	      attention('2026-12-08T16:00:00Z'), // 11:00 NY: sent now
+   133	      ready('2026-12-10T15:00:00Z'),
+   134	    ]);
+   135	    expect(r.sent.map((d) => `${d.at} ${d.email}`)).toEqual([
+   136	      '2026-12-08T16:00:00.000Z attention',
+   137	      '2026-12-10T15:00:00.000Z ready',
+   138	    ]);
+   139	    expect(r.sent[1]!.message).toMatchObject({ unrecovered: [{ itemId: 'itm_9', format: 'VHS', label: '' }] });
+   140	  });
+   141	
+   142	  it('a second alert for the same item is not sent again', () => {
+   143	    const r = runSyn([attention('2026-12-08T16:00:00Z'), attention('2026-12-08T17:00:00Z')]);
+   144	    expect(ofOrder(r)).toEqual([
+   145	      expect.stringMatching(/sent ord_test attention/),
+   146	      expect.stringMatching(/dropped already_sent ord_test attention/),
+   147	    ]);
+   148	  });
+   149	
+   150	  it.each([
+   151	    ['20:59', '2026-12-09T01:59:00Z', 'sent'],
+   152	    ['21:00', '2026-12-09T02:00:00Z', 'held'],
+   153	    ['07:59', '2026-12-09T12:59:00Z', 'held'],
+   154	    ['08:00', '2026-12-09T13:00:00Z', 'sent'],
+   155	  ])('at %s New York the alert is %s', (_local, at, outcome) => {
+   156	    const r = runSyn([attention(at)]);
+   157	    expect(r.decisions[0]!.outcome).toBe(outcome);
+   158	    expect(r.decisions[0]!.at).toBe(new Date(at).toISOString());
+   159	  });
+   160	
+   161	  it('isOvernight uses the customer zone: 22:00 New York is 19:00 Los Angeles', () => {
+   162	    const t = Date.parse('2026-12-09T03:00:00Z');
+   163	    expect(isOvernight(t, 'America/New_York')).toBe(true);
+   164	    expect(isOvernight(t, 'America/Los_Angeles')).toBe(false);
+   165	  });
+   166	
+   167	  it('holds and releases in Chicago time for a customer with no known zone, and says so', () => {
+   168	    const r = runSyn([attention('2026-12-09T04:00:00Z', {})].map((e) => ({ ...e, customerId: 'cus_new' })));
+   169	    // 22:00 Chicago → held until 08:00 Chicago (14:00Z), released by the end-of-input flush.
+   170	    expect(r.decisions.map((d) => `${d.at} ${d.outcome} ${d.timeZoneFallback}`)).toEqual([
+   171	      '2026-12-09T04:00:00.000Z held true',
+   172	      '2026-12-09T14:00:00.000Z sent true',
+   173	    ]);
+   174	  });
+   175	});
+   176	
+   177	describe('end of input (synthetic)', () => {
+   178	  it('releases a held alert after the last event by default', () => {
+   179	    const r = runSyn([attention('2026-12-09T03:00:00Z')]);
+   180	    expect(r.decisions.map((d) => `${d.at} ${d.outcome}`)).toEqual([
+   181	      '2026-12-09T03:00:00.000Z held',
+   182	      '2026-12-09T13:00:00.000Z sent',
+   183	    ]);
+   184	  });
+   185	
+   186	  it('keeps it held when `until` is before 8am', () => {
+   187	    const r = runSyn([attention('2026-12-09T03:00:00Z')], { until: '2026-12-09T12:59:59Z' });
+   188	    expect(r.decisions.map((d) => d.outcome)).toEqual(['held']);
+   189	  });
+   190	
+   191	  it('sends it when `until` is exactly 8am', () => {
+   192	    const r = runSyn([attention('2026-12-09T03:00:00Z')], { until: '2026-12-09T13:00:00Z' });
+   193	    expect(r.decisions.map((d) => d.outcome)).toEqual(['held', 'sent']);
+   194	  });
+   195	});
+   196	
+   197	describe('two tracks (synthetic, SPEC D2)', () => {
+   198	  it('sends both shipped back and a later ready', () => {
+   199	    const r = runSyn([ev('box_shipped_back', '2026-12-09T15:00:00Z'), ready('2026-12-09T16:00:00Z')]);
+   200	    expect(r.sent.map((d) => d.email)).toEqual(['shipped', 'ready']);
+   201	  });
+   202	
+   203	  it('drops box received after digitizing has started', () => {
+   204	    const r = runSyn([digitized('2026-12-09T15:00:00Z'), ev('box_received', '2026-12-09T14:00:00Z')]);
+   205	    expect(ofOrder(r)).toEqual(['2026-12-09T15:00:00.000Z dropped stale ord_test received']);
+   206	  });
+   207	
+   208	  it('sends nothing immediate for counted, even after shipped back', () => {
+   209	    const r = runSyn([ev('box_shipped_back', '2026-12-09T15:00:00Z'), counted('2026-12-09T16:00:00Z')]);
+   210	    expect(r.sent.map((d) => d.email)).toEqual(['shipped']);
+   211	  });
+   212	});
+   213	
+   214	describe('feature flags (SPEC D11)', () => {
+   215	  const full = run(realEvents());
+   216	  const sentBy = (r: ReturnType<typeof run>, emails: string[]) =>
+   217	    sends(r).filter((s) => emails.some((e) => s.endsWith(` ${e}`)));
+   218	
+   219	  it('immediate off: no received, ready or shipped; alerts unchanged', () => {
+   220	    const r = run(realEvents(), { flags: { immediate: false } });
+   221	    expect(sentBy(r, ['received', 'ready', 'shipped'])).toEqual([]);
+   222	    expect(sentBy(r, ['attention'])).toEqual(sentBy(full, ['attention']));
+   223	    // 6, not 7: ord_1042's late box_received is dropped as stale before the flag matters.
+   224	    expect(r.decisions.filter((d) => d.reason === 'flag_off')).toHaveLength(6);
+   225	  });
+   226	
+   227	  it('needsAttention off: no alerts, and the other emails unchanged', () => {
+   228	    const r = run(realEvents(), { flags: { needsAttention: false } });
+   229	    expect(sentBy(r, ['attention'])).toEqual([]);
+   230	    expect(sentBy(r, ['received', 'ready', 'shipped'])).toEqual(sentBy(full, ['received', 'ready', 'shipped']));
+   231	    expect(byEvent(r, 'evt_0005')).toEqual(['2026-12-03T04:12:40.000Z dropped flag_off ord_1042 attention evt_0005']);
+   232	  });
+   233	
+   234	  it('needsAttention off: the ready email does not name unrecovered items', () => {
+   235	    const r = runSyn([counted('2026-12-08T15:00:00Z'), attention('2026-12-08T16:00:00Z'), ready('2026-12-10T15:00:00Z')], {
+   236	      flags: { needsAttention: false },
+   237	    });
+   238	    expect(r.sent.map((d) => d.email)).toEqual(['ready']);
+   239	    expect(r.sent[0]!.message).toMatchObject({ unrecovered: [] });
+   240	  });
+   241	
+   242	  it('digest off: immediate emails unchanged', () => {
+   243	    expect(sends(run(realEvents(), { flags: { digest: false } }))).toEqual(sends(full));
+   244	  });
+   245	});
