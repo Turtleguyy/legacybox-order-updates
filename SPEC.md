@@ -29,7 +29,7 @@ All of this lives in `src/rules.ts` as data, along with the config: time zones, 
 | `box_received`          | shared · 0   | immediate                      | immediate      | either track past received                            | `received:{order}`              |
 | `items_counted`         | physical · 1 | digest                         | digest         | physical track ≥ shipped back                         | (digest)                        |
 | `box_shipped_back`      | physical · 2 | immediate                      | immediate      | already sent                                          | `shipped:{order}`               |
-| `item_digitized`        | digital · 1  | digest                         | digest         | digital track ≥ ready                                 | (digest)                        |
+| `item_digitized`        | digital · 1  | digest                         | digest         | digital track ≥ ready, or item already digitized      | (digest)                        |
 | `order_quality_checked` | digital · 2  | never                          | —              | always (internal)                                     | —                               |
 | `order_ready`           | digital · 3  | immediate                      | immediate      | already sent                                          | `ready:{order}`                 |
 | `item_needs_attention`  | item-level   | immediate, held overnight (D3) | needsAttention | at send time: item digitized, or already named in a sent ready email | `attention:{order}:{item}`      |
@@ -77,7 +77,7 @@ That's 9 digests and 8 immediate emails, and cus_77 gets two digests on 12-03 wi
 ## Layout and commands
 
 `src/{events,time,state,rules,engine,cli}.ts`, `src/render/{immediate,digest,layout}.ts`, `test/*.test.ts`.
-Dependencies: `typescript`, `vitest`, `tsx`, `@types/node`.
+Dependencies: `typescript`, `vitest`, `@types/node`. The CLI runs with Node's built-in TypeScript support (Node ≥ 22.18), so `tsx` isn't needed.
 `npm test` runs all tests. `npm run emails -- [--until ISO]` writes `out/`.
 
 ## Slices
@@ -89,12 +89,13 @@ Covers loading and validating the events, dedupe, the arrival clock, the two-tra
 Tests:
 
 - Loads 134 raw events, of which 126 are unique. Each of the 8 duplicate IDs is kept once (the first occurrence).
-- The arrival clock gives exactly the 6 late events (evt_0124, evt_0001, evt_0067, evt_0080, evt_0083, evt_0086) an arrival later than their `occurred_at`.
+- The arrival clock gives exactly the 5 late events (evt_0124, evt_0001, evt_0080, evt_0083, evt_0086) an arrival later than their `occurred_at`. (evt_0067 looks late only in its duplicate copy, which dedupe removes first.)
 - ord_2001: quality checked after ready leaves the digital track at ready.
 - ord_1042: box received after counted marks the event stale, and received is already set by the counted event.
 - _Synthetic:_ the first event is `item_digitized` → received is implied, and the physical track stays at none.
 - ord_1043: 142 expected items, 96 digitized at the end, itm_88 still needs attention.
 - ord_1042 itm_3 goes from needs attention to digitized.
+- _Synthetic:_ a second `item_digitized` for an item that's already digitized (new `event_id`) is stale and doesn't change progress.
 - cus_77's two orders are tracked independently, with no shared counts.
 - Time zones: 08:00 New York → 13:00Z in December and 12:00Z in July. 18:00 Chicago → 00:00Z the next day in December. Correct around the March and November DST changes. Unknown customer → Chicago, with a flag set.
 - Malformed event (missing `event_id` or a bad date) → clear error.
