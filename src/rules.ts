@@ -2,6 +2,8 @@
 // family hears about it. Everything a product decision can change lives here.
 // See SPEC.md for the reasoning behind each entry.
 
+import type { ImmediateMessage } from './messages.ts';
+
 // ---------------------------------------------------------------------------
 // Tracks (SPEC D1, D2)
 //
@@ -15,7 +17,7 @@ export const DIGITAL_STEPS = ['none', 'digitizing', 'quality_checked', 'ready'] 
 export type PhysicalStep = (typeof PHYSICAL_STEPS)[number];
 export type DigitalStep = (typeof DIGITAL_STEPS)[number];
 
-export type EventRule =
+export type TrackRule =
   /** "Received": step 0 of both tracks. Stale once either track has moved past it. */
   | { track: 'shared' }
   /** A step on the physical track. Stale once the track has reached `staleFrom`. */
@@ -28,15 +30,90 @@ export type EventRule =
 // On top of the track checks: any event about an item (item_digitized,
 // item_needs_attention) is stale once that item is already digitized.
 
+// ---------------------------------------------------------------------------
+// What the family hears (SPEC rules table)
+// ---------------------------------------------------------------------------
+
+/** Feature flags, split by risk (BRIEF "Rollout"). Each can be turned off alone. */
+export interface Flags {
+  /** Box received, memories ready, originals shipped back. */
+  immediate: boolean;
+  /** The needs-attention email, and the "couldn't recover" part of the ready email. */
+  needsAttention: boolean;
+  /** The daily digest. */
+  digest: boolean;
+}
+
+export const FLAGS: Flags = { immediate: true, needsAttention: true, digest: true };
+
+export type ImmediateEmail = 'received' | 'shipped' | 'ready' | 'attention';
+
+export type SendRule =
+  /** Its own email right away (once per dedupe key). Bad news may wait overnight. */
+  | { send: 'immediate'; email: ImmediateEmail; flag: keyof Flags }
+  /** Folded into the next 6pm digest. */
+  | { send: 'digest' }
+  /** Never shown to the family. */
+  | { send: 'never'; why: string };
+
+export type EventRule = TrackRule & SendRule;
+
 export const EVENT_RULES = {
-  box_received: { track: 'shared' },
-  items_counted: { track: 'physical', step: 'counted', staleFrom: 'shipped_back' },
-  box_shipped_back: { track: 'physical', step: 'shipped_back' },
-  item_digitized: { track: 'digital', step: 'digitizing', staleFrom: 'ready' },
-  order_quality_checked: { track: 'digital', step: 'quality_checked' },
-  order_ready: { track: 'digital', step: 'ready' },
-  item_needs_attention: { track: 'item' },
+  box_received: { track: 'shared', send: 'immediate', email: 'received', flag: 'immediate' },
+  items_counted: { track: 'physical', step: 'counted', staleFrom: 'shipped_back', send: 'digest' },
+  box_shipped_back: { track: 'physical', step: 'shipped_back', send: 'immediate', email: 'shipped', flag: 'immediate' },
+  item_digitized: { track: 'digital', step: 'digitizing', staleFrom: 'ready', send: 'digest' },
+  order_quality_checked: { track: 'digital', step: 'quality_checked', send: 'never', why: 'internal' },
+  order_ready: { track: 'digital', step: 'ready', send: 'immediate', email: 'ready', flag: 'immediate' },
+  item_needs_attention: { track: 'item', send: 'immediate', email: 'attention', flag: 'needsAttention' },
 } as const satisfies Record<string, EventRule>;
+
+/**
+ * Which emails carry bad news, judged on the message about to go out. Bad
+ * news that would arrive overnight waits (SPEC D3), wherever it appears.
+ */
+export const CARRIES_BAD_NEWS: Record<ImmediateEmail, (m: ImmediateMessage) => boolean> = {
+  attention: () => true,
+  ready: (m) => m.email === 'ready' && m.unrecovered.length > 0,
+  received: () => false,
+  shipped: () => false,
+};
+
+/**
+ * When held emails are released at the same moment, lower goes first. The
+ * ready email goes before alerts, so an alert for an item it already names
+ * is dropped instead of repeating the bad news (SPEC D4).
+ */
+export const RELEASE_ORDER: Record<ImmediateEmail, number> = { ready: 0, attention: 1, received: 2, shipped: 2 };
+
+/**
+ * Bad news that arrives overnight, customer-local, waits until `endHour`
+ * (SPEC D3). On arrival at or after startHour, or before endHour, it's held.
+ * At release it's checked again (SPEC D4).
+ */
+export const OVERNIGHT = { startHour: 21, endHour: 8 };
+
+/** What the family is told about each needs-attention reason. Warm, no fault. */
+export const ATTENTION_REASONS: Record<string, string> = {
+  tape_broken_repairing:
+    "The tape inside has snapped. Our team is repairing it by hand, and we'll keep going as soon as it's mended.",
+  cannot_play_mold:
+    "We found mold on the tape, so we can't play it safely right now. Playing it could damage it further, so we've paused while we work out the safest next step.",
+};
+export const ATTENTION_REASON_FALLBACK =
+  'It needs a closer look from our team before we can carry on.';
+
+/** The ask in every email about an item in trouble (BRIEF "What support needs"). */
+export const HELP_ASK = 'Reply or call us so we can help.';
+
+/** How unlabeled items are named: [one, many] (SPEC D8). */
+export const FORMAT_NOUNS: Record<string, [string, string]> = {
+  VHS: ['VHS tape', 'VHS tapes'],
+  MiniDV: ['MiniDV tape', 'MiniDV tapes'],
+  '8mm film': ['reel of 8mm film', 'reels of 8mm film'],
+  photos: ['photo batch', 'photo batches'],
+};
+export const FORMAT_NOUN_FALLBACK: [string, string] = ['item', 'items'];
 
 export type EventType = keyof typeof EVENT_RULES;
 export const EVENT_TYPES = Object.keys(EVENT_RULES) as EventType[];

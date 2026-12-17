@@ -8,21 +8,21 @@ Built from BRIEF.md. This spec covers the piece that decides what a family hears
 | --- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | D1  | **Received, then two tracks.** "Received" is the first step of both tracks. After it, _physical_ (counted → shipped back) and _digital_ (digitizing → quality checked → ready) move independently. Stale checks only compare steps on the same track, so received is behind any later step on either track. |
 | D2  | **Stale = behind the track.** An update is dropped if its track has already reached a later step. A late "box received" after counted _or_ digitizing is dropped. "Ready" after "shipped back" is still sent, because they're on different tracks. This changes the brief's "shipped before ready" example. |
-| D3  | **Overnight = 21:00–08:00 customer-local**, judged at _arrival_ time. Bad news that arrives overnight is held until 08:00 local.                                                                                                                                                                            |
-| D4  | **At release, check again.** At 08:00 a held needs-attention email is dropped if the item has been digitized (`resolved`), or if a ready email that names the item has already gone out (`covered_by_ready`). Otherwise it's sent. Ready on its own doesn't resolve an item, so an alert that arrives after the ready email is still sent. |
+| D3  | **Overnight = 21:00–08:00 customer-local**, judged at _arrival_ time. Any email carrying bad news that arrives overnight is held until 08:00 local: the needs-attention alert, and a ready email that names items we couldn't recover. A ready email with nothing lost goes out right away. |
+| D4  | **At release, check again.** At 08:00 a held needs-attention email is dropped if the item has been digitized (`resolved`), or if a ready email that names the item has already gone out (`covered_by_ready`). Otherwise it's sent, with the item's latest reason. Held emails released at the same moment go ready first, so the ready email covers alerts instead of repeating them. A held ready email is rebuilt at release, so an item fixed overnight isn't named. Ready on its own doesn't resolve an item, so an alert that arrives after the ready email is still sent. |
 | D5  | **Digest window** runs from the previous 18:00 America/Chicago cutoff (exclusive) to this one (inclusive), by arrival time. An event exactly at the cutoff counts toward that cutoff's digest. A digest is sent only if a non-stale digest event (counted, digitized) arrived in the window.                |
 | D6  | **No digitizing news after ready.** This follows from D2: once the digital track is at ready, `item_digitized` is stale. So an order that's ready gets no further digests unless a physical digest event arrives, and none ever does in practice.                                                           |
 | D7  | **Unresolved problems aren't repeated.** The needs-attention email is the only message about a problem. Digests show a neutral count ("1 we're looking after"). When an item whose needs-attention email _was sent_ is digitized, that day's digest says so by name ("Good news: _Wedding_ is done").       |
 | D8  | **One counted unit = one item.** Unlabeled items fall back to format nouns (singular and plural) from the rules file, with "item/items" for unknown formats.                                                                                                                                                |
-| D9  | **Clock.** Arrival time = the latest `occurred_at` seen so far in file order. A timer fires once the clock moves past its time. At the end of the input, timers fire up to `--until`. If `--until` isn't given, they fire up to the end of the last event's Chicago day, so the final 6pm digest goes out.  |
+| D9  | **Clock.** Arrival time = the latest `occurred_at` seen so far in file order. A timer fires once the clock moves past its time. At the end of the input, timers fire up to `--until`. If `--until` isn't given, they fire up to the first 6pm Chicago cutoff at or after the last arrival, so the final digest goes out (and any alert held from the night before is released).  |
 | D10 | **Time zones (assumption).** cus_77 = America/New_York, cus_88 = America/Los_Angeles. An unknown customer falls back to America/Chicago and is marked in the sent log. Time zones are handled with `Intl` only, plus a small wall-clock → UTC helper.                                                       |
-| D11 | **Feature flags** `digest`, `needsAttention` and `immediate` are booleans in the rules config, all on. An update blocked by a flag goes in the log as dropped (`flag_off`). The "couldn't recover" section of the ready email is attention content, so it's included only when `needsAttention` is on. When that flag is off, support reaches out directly. There's no per-customer stop setting yet. |
-| D12 | **Output.** Every email sent, immediate or digest, is rendered to `out/emails/*.html`. `out/sent-log.json` lists every decision: sent, held, or dropped, with the reason.                                                                                                                                   |
+| D11 | **Feature flags** `digest`, `needsAttention` and `immediate` are booleans in the rules config, all on. An update blocked by a flag goes in the log as dropped (`flag_off`). The "couldn't recover" section of the ready email is attention content, so it's included only when `needsAttention` is on. When that flag is off, support reaches out directly, and the ready email still says "everything we could digitize", never "everything from your order". There's no per-customer stop setting yet. |
+| D12 | **Output.** Every email sent, immediate or digest, is rendered to `out/emails/*.html`. `out/sent-log.json` lists every decision: sent, held, or dropped, with the reason. An event that contradicts earlier ones (an order changing customer) is logged as dropped `invalid` and the run carries on; a file that can't be parsed at all stops the run with a clear error. |
 | D13 | **Ready names unrecovered items.** When the digital track reaches ready, any item still marked needs attention is treated as couldn't be recovered (an assumption, listed as an open question in the brief). The ready email names each one by label, or by fallback ("1 VHS tape"), with the same warm "Reply or call us so we can help." It names them whether or not an alert was sent before. |
 
 ## Rules table
 
-All of this lives in `src/rules.ts` as data, along with the config: time zones, digest time, overnight window, format nouns, reason copy and flags. The engine has no event-type-specific `if` statements outside that file.
+All of this lives in `src/rules.ts` as data, along with the config: time zones, digest time, overnight window, format nouns, reason copy and flags. The engine decides from those rule fields (send kind, flag, hold, stale steps) and never by event name; it branches on the email kind only to build the message.
 
 | Event type              | Track · step | Kind                           | Flag           | Dropped when (besides duplicate `event_id`)           | Dedupe key                      |
 | ----------------------- | ------------ | ------------------------------ | -------------- | ----------------------------------------------------- | ------------------------------- |
@@ -47,12 +47,13 @@ OrderState {
   digital:  none | digitizing | quality_checked | ready   // only moves forward
   expected: { [format]: count }                           // from items_counted
   items: { [itemId]: { format, label, status: digitized | needs_attention,
-                       attentionSent: boolean } }
-  sentKeys: Set<string>
-  digestPending: { newlyDigitized: itemId[], counted: boolean,
-                   resolved: itemId[] }                   // reset at each cutoff
+                       attentionReason? } }
 }
-Engine { clock (arrival), seenEventIds, orders, timers (min-heap by time), outbox }
+// Facts (OrderState) are kept apart from what the family has been told (Engine.notified),
+// so the facts can be rebuilt from events without replaying sends.
+// Slice 3 adds per-order digest state: what changed since the last cutoff.
+Engine { clock (arrival), seenEventIds, orders, timers (sorted by time),
+         notified: per order { sentKeys, namedInReady, attentionSent }, decisions }
 ```
 
 - **Tracks never move backward.** A late or out-of-order event that's behind its track updates facts (labels, item status) but sends nothing.
@@ -112,7 +113,10 @@ Tests:
 - Quality checked → never sent.
 - Wedding: arrives 23:12 New York → held → sent at 2026-12-03T13:00Z. Moldy tape: arrives 21:31 New York → held → sent at 2026-12-05T13:00Z.
 - _Synthetic:_ held, then the item is digitized before 08:00 → dropped (`resolved`).
-- _Synthetic:_ held, then the order is ready before 08:00 → the ready email names the item and the held alert is dropped (`covered_by_ready`). The family gets exactly one message about that item.
+- _Synthetic:_ alert held at 23:00, ready (naming the item) arrives at 02:00 → the ready email is held too. At 08:00 it goes first, and the alert is dropped (`covered_by_ready`). The family gets exactly one message about that item.
+- _Synthetic:_ a ready email with nothing lost at 02:00 → sent right away. A held ready email whose item is digitized before 08:00 → sent at 08:00 naming nothing.
+- _Synthetic:_ two alerts for one item held overnight with different reasons → one email at 08:00 with the latest reason.
+- _Synthetic:_ an event whose order changes customer → dropped `invalid`, and every other email is unchanged.
 - _Synthetic:_ needs attention arrives after the ready email was sent → the alert is sent, because the item wasn't named and the problem is still true.
 - _Synthetic:_ overnight boundaries. 20:59 local → sent immediately. 21:00 and 07:59 → held. 08:00 → sent immediately.
 - _Synthetic (D2):_ shipped back arrives before ready → both are sent. Counted after shipped back → stale. Box received after digitizing (no counted) → stale.
@@ -121,7 +125,8 @@ Tests:
 - The needs-attention email contains the label (or fallback), the reason copy and "Reply or call us so we can help."
 - ord_1042's ready email has no "couldn't recover" section (Wedding was digitized before ready).
 - _Synthetic:_ ready with one unresolved item whose alert was already sent → the ready email names it (label, or fallback when it has no label), and no second alert is sent.
-- _Synthetic:_ the same, with `needsAttention` off → the ready email has no "couldn't recover" section, and the ready email is otherwise identical.
+- _Synthetic:_ the same, with `needsAttention` off → no "couldn't recover" section, and the lead line still says "everything we could digitize".
+- The unrecovered list renders as real `<li>` elements, with labels escaped once.
 
 ### Slice 3: digest HTML
 

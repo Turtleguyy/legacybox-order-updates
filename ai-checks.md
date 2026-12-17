@@ -13,3 +13,11 @@
 ## Slice 1
 
 - Claude caught an issue where an item could get a duplicate digitized event under a new event id. Fixed by add a digitized status check when deciding if an event is stale or not.
+
+## Slice 2
+
+- Claude found an issue in the ready email where html was being double-escaped. Fixed by using the raw() helper method.
+- Claude found an issue with the needs-attention email where the reason could be out of date. Fixed by checking the item's attentionReason, which gets updated when overnight events come in for the same item.
+- Claude caught an issue with one of the feature flags. If the needs attention emails are turned off, the ready email would report everything was good. The fix is to check for unrecovered items in the ready message.
+- Claude found an edge-case where a ready email could contain information about a problem before the customer had been notified about it. Fixed by holding off ready emails until morning if there unrecovered items.
+- Claude found a problem with the event engine where malformed event data would stop the whole run. Fixed by catching those events, logging them as invalid, and continuing on.
