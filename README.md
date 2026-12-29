@@ -167,5 +167,5 @@ src/
   render/           HTML for each email
   cli.ts            npm run emails
 test/               one file per area; run with npm test
-transcripts/        Claude Code session logs, unedited
+transcripts/        Claude Code session logs (see its README)
 ```

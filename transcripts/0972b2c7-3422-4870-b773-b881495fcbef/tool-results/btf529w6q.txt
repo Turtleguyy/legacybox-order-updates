@@ -1,0 +1,669 @@
+import { describe, expect, it } from 'vitest';
+import { isOvernight, run, type Decision, type RunOptions } from '../src/engine.ts';
+import type { OrderEvent } from '../src/events.ts';
+import { ev, realEvents } from './helpers.ts';
+
+const brief = (d: Decision, withEvent = true) =>
+  [d.at, d.outcome, d.reason, d.orderId, d.email, withEvent && d.eventId].filter(Boolean).join(' ');
+// Slice 2 tests look at immediate emails only; digests are covered in digest.test.ts.
+const imm = (r: ReturnType<typeof run>) => r.sent.filter((d) => d.email !== 'digest');
+const sends = (r: ReturnType<typeof run>) => imm(r).map((d) => `${d.at} ${d.orderId} ${d.email}`);
+const byEvent = (r: ReturnType<typeof run>, id: string) => r.decisions.filter((d) => d.eventId === id).map((d) => brief(d));
+
+describe('immediate updates on events.json', () => {
+  const r = run(realEvents());
+
+  it('sends exactly the 8 immediate emails in the spec, at the right times', () => {
+    expect(sends(r)).toEqual([
+      '2026-11-30T16:45:00.000Z ord_2001 received',
+      '2026-12-02T15:10:00.000Z ord_2001 ready',
+      '2026-12-03T13:00:00.000Z ord_1042 attention',
+      '2026-12-03T14:00:12.000Z ord_1043 received',
+      '2026-12-03T17:30:00.000Z ord_2001 shipped',
+      '2026-12-04T14:30:00.000Z ord_1042 ready',
+      '2026-12-05T13:00:00.000Z ord_1043 attention',
+      '2026-12-05T16:00:00.000Z ord_1042 shipped',
+    ]);
+  });
+
+  it('sends one ready email for ord_2001 despite the duplicate evt_0125', () => {
+    expect(byEvent(r, 'evt_0125')).toEqual([
+      '2026-12-02T15:10:00.000Z sent ord_2001 ready evt_0125',
+      '2026-12-02T15:10:00.000Z dropped duplicate ord_2001 evt_0125',
+    ]);
+  });
+
+  it('logs every duplicate as dropped', () => {
+    expect(r.decisions.filter((d) => d.reason === 'duplicate')).toHaveLength(8);
+  });
+
+  it("never sends ord_1042's late box_received (stale)", () => {
+    expect(byEvent(r, 'evt_0001')).toEqual(['2026-12-04T15:27:00.000Z dropped stale ord_1042 received evt_0001']);
+  });
+
+  it('never sends quality checked', () => {
+    expect(byEvent(r, 'evt_0124')).toEqual(['2026-12-02T19:04:00.000Z dropped internal ord_2001 evt_0124']);
+    expect(byEvent(r, 'evt_0010')).toEqual(['2026-12-04T13:00:00.000Z dropped internal ord_1042 evt_0010']);
+  });
+
+  it('holds the Wedding alert (23:12 New York) until 8am, then sends it', () => {
+    expect(byEvent(r, 'evt_0005')).toEqual([
+      '2026-12-03T04:12:40.000Z held overnight ord_1042 attention evt_0005',
+      '2026-12-03T13:00:00.000Z sent ord_1042 attention evt_0005',
+    ]);
+    expect(r.decisions.find((d) => d.eventId === 'evt_0005' && d.outcome === 'held')!.releaseAt)
+      .toBe('2026-12-03T13:00:00.000Z');
+  });
+
+  it('holds the moldy tape alert (21:31 New York) until 8am, then sends it', () => {
+    expect(byEvent(r, 'evt_0111')).toEqual([
+      '2026-12-05T02:31:09.000Z held overnight ord_1043 attention evt_0111',
+      '2026-12-05T13:00:00.000Z sent ord_1043 attention evt_0111',
+    ]);
+  });
+
+  it("ord_1042's ready email names nothing as unrecovered (Wedding was digitized first)", () => {
+    const ready = imm(r).find((d) => d.orderId === 'ord_1042' && d.email === 'ready')!;
+    expect(ready.message).toMatchObject({ email: 'ready', unrecovered: [] });
+  });
+
+  it('never sends the same dedupe key twice', () => {
+    const keys = imm(r).map((d) => d.key);
+    expect(new Set(keys).size).toBe(keys.length);
+  });
+
+  it('uses no time zone fallbacks for the two known customers', () => {
+    expect(r.decisions.some((d) => d.timeZoneFallback)).toBe(false);
+  });
+});
+
+// --- Synthetic orders --------------------------------------------------------
+// cus_77 is in New York. In December, New York is UTC-5.
+
+const item = { item_id: 'itm_9', format: 'VHS', label: '' };
+const counted = (at: string) => ev('items_counted', at, { counts: { VHS: 2 } });
+const attention = (at: string, data: Record<string, unknown> = {}) =>
+  ev('item_needs_attention', at, { ...item, reason: 'cannot_play_mold', ...data });
+const digitized = (at: string) => ev('item_digitized', at, item);
+const ready = (at: string) => ev('order_ready', at);
+const tick = (at: string) => ev('box_received', at, {}, { order: 'ord_clock' }); // advances the clock only
+
+const runSyn = (events: OrderEvent[], options?: RunOptions) => run(events, options);
+const ofOrder = (r: ReturnType<typeof run>) =>
+  r.decisions.filter((d) => d.orderId === 'ord_test' && d.email !== 'digest').map((d) => brief(d, false));
+
+describe('overnight hold and recheck (synthetic)', () => {
+  it('drops a held alert when the item is digitized before 8am', () => {
+    const r = runSyn([
+      counted('2026-12-08T15:00:00Z'),
+      attention('2026-12-09T03:00:00Z'), // 22:00 NY
+      digitized('2026-12-09T11:00:00Z'), // 06:00 NY
+      tick('2026-12-09T14:00:00Z'),
+    ]);
+    expect(ofOrder(r).filter((l) => l.includes('attention'))).toEqual([
+      expect.stringMatching(/^2026-12-09T03:00:00.000Z held overnight/),
+      expect.stringMatching(/^2026-12-09T13:00:00.000Z dropped resolved ord_test attention/),
+    ]);
+  });
+
+  it('holds a ready email that names a lost item overnight; at 8am it goes first and covers the held alert', () => {
+    const r = runSyn([
+      counted('2026-12-08T15:00:00Z'),
+      attention('2026-12-09T04:00:00Z', { label: 'Graduation' }), // 23:00 NY
+      ready('2026-12-09T07:00:00Z'), // 02:00 NY
+      tick('2026-12-09T14:00:00Z'),
+    ]);
+    expect(ofOrder(r)).toEqual([
+      '2026-12-09T04:00:00.000Z held overnight ord_test attention',
+      '2026-12-09T07:00:00.000Z held overnight ord_test ready',
+      '2026-12-09T13:00:00.000Z sent ord_test ready',
+      '2026-12-09T13:00:00.000Z dropped covered_by_ready ord_test attention',
+    ]);
+    const readyMsg = imm(r).find((d) => d.email === 'ready')!.message;
+    expect(readyMsg).toMatchObject({ partial: true, unrecovered: [{ itemId: 'itm_9', label: 'Graduation' }] });
+    const mentions = imm(r).filter((d) => JSON.stringify(d.message).includes('itm_9'));
+    expect(mentions).toHaveLength(1);
+  });
+
+  it('sends a ready email with no bad news right away, even overnight', () => {
+    const r = runSyn([counted('2026-12-08T15:00:00Z'), digitized('2026-12-08T16:00:00Z'), ready('2026-12-09T07:00:00Z')]);
+    expect(ofOrder(r)).toEqual(['2026-12-09T07:00:00.000Z sent ord_test ready']);
+  });
+
+  it('a held ready email whose item is fixed before 8am goes out with nothing lost', () => {
+    const r = runSyn([
+      counted('2026-12-08T15:00:00Z'),
+      attention('2026-12-08T16:00:00Z'), // 11:00 NY: sent
+      ready('2026-12-09T07:00:00Z'), // 02:00 NY: names itm_9, held
+      digitized('2026-12-09T10:00:00Z'), // 05:00 NY
+      tick('2026-12-09T14:00:00Z'),
+    ]);
+    const readyDecisions = r.decisions.filter((d) => d.email === 'ready').map((d) => `${d.at} ${d.outcome}`);
+    expect(readyDecisions).toEqual(['2026-12-09T07:00:00.000Z held', '2026-12-09T13:00:00.000Z sent']);
+    expect(imm(r).find((d) => d.email === 'ready')!.message).toMatchObject({ partial: false, unrecovered: [] });
+  });
+
+  it('a held alert goes out with the latest reason for that item', () => {
+    const r = runSyn([
+      attention('2026-12-09T03:00:00Z', { reason: 'tape_broken_repairing' }), // 22:00 NY
+      attention('2026-12-09T04:30:00Z', { reason: 'cannot_play_mold' }), // 23:30 NY
+      tick('2026-12-09T14:00:00Z'),
+    ]);
+    expect(ofOrder(r)).toEqual([
+      '2026-12-09T03:00:00.000Z held overnight ord_test attention',
+      '2026-12-09T04:30:00.000Z held overnight ord_test attention',
+      '2026-12-09T13:00:00.000Z sent ord_test attention',
+      '2026-12-09T13:00:00.000Z dropped already_sent ord_test attention',
+    ]);
+    expect(imm(r)[0]!.message).toMatchObject({ reason: 'cannot_play_mold' });
+  });
+
+  it('sends an alert that arrives after the ready email (not named, still true)', () => {
+    const r = runSyn([counted('2026-12-08T15:00:00Z'), ready('2026-12-09T15:00:00Z'), attention('2026-12-09T16:00:00Z')]);
+    expect(imm(r).map((d) => d.email)).toEqual(['ready', 'attention']);
+    expect(imm(r)[0]!.message).toMatchObject({ unrecovered: [] });
+  });
+
+  it('names an unresolved item in the ready email without sending a second alert', () => {
+    const r = runSyn([
+      counted('2026-12-08T15:00:00Z'),
+      attention('2026-12-08T16:00:00Z'), // 11:00 NY: sent now
+      ready('2026-12-10T15:00:00Z'),
+    ]);
+    expect(imm(r).map((d) => `${d.at} ${d.email}`)).toEqual([
+      '2026-12-08T16:00:00.000Z attention',
+      '2026-12-10T15:00:00.000Z ready',
+    ]);
+    expect(imm(r)[1]!.message).toMatchObject({ unrecovered: [{ itemId: 'itm_9', format: 'VHS', label: '' }] });
+  });
+
+  it('a second alert for the same item is not sent again', () => {
+    const r = runSyn([attention('2026-12-08T16:00:00Z'), attention('2026-12-08T17:00:00Z')]);
+    expect(ofOrder(r)).toEqual([
+      expect.stringMatching(/sent ord_test attention/),
+      expect.stringMatching(/dropped already_sent ord_test attention/),
+    ]);
+  });
+
+  it.each([
+    ['20:59', '2026-12-09T01:59:00Z', 'sent'],
+    ['21:00', '2026-12-09T02:00:00Z', 'held'],
+    ['07:59', '2026-12-09T12:59:00Z', 'held'],
+    ['08:00', '2026-12-09T13:00:00Z', 'sent'],
+  ])('at %s New York the alert is %s', (_local, at, outcome) => {
+    const r = runSyn([attention(at)]);
+    expect(r.decisions[0]!.outcome).toBe(outcome);
+    expect(r.decisions[0]!.at).toBe(new Date(at).toISOString());
+  });
+
+  it('isOvernight uses the customer zone: 22:00 New York is 19:00 Los Angeles', () => {
+    const t = Date.parse('2026-12-09T03:00:00Z');
+    expect(isOvernight(t, 'America/New_York')).toBe(true);
+    expect(isOvernight(t, 'America/Los_Angeles')).toBe(false);
+  });
+
+  it('holds and releases in Chicago time for a customer with no known zone, and says so', () => {
+    const r = runSyn([attention('2026-12-09T04:00:00Z', {})].map((e) => ({ ...e, customerId: 'cus_new' })));
+    // 22:00 Chicago → held until 08:00 Chicago (14:00Z), released by the end-of-input flush.
+    expect(r.decisions.map((d) => `${d.at} ${d.outcome} ${d.timeZoneFallback}`)).toEqual([
+      '2026-12-09T04:00:00.000Z held true',
+      '2026-12-09T14:00:00.000Z sent true',
+    ]);
+  });
+});
+
+describe('invalid events', () => {
+  it('logs an event whose order changes customer as invalid, and carries on for everyone else', () => {
+    const events = realEvents();
+    const at = events.findIndex((e) => e.eventId === 'evt_0011'); // ord_1042 order_ready
+    const bad = { ...events[at]!, eventId: 'evt_bad', customerId: 'cus_99' };
+    const r = run([...events.slice(0, at), bad, ...events.slice(at)]);
+    expect(r.decisions.find((d) => d.eventId === 'evt_bad')).toMatchObject({
+      outcome: 'dropped',
+      reason: 'invalid',
+      detail: 'order ord_1042 belongs to cus_77, not cus_99',
+    });
+    expect(sends(r)).toEqual(sends(run(events)));
+  });
+});
+
+describe('end of input (synthetic)', () => {
+  it('releases a held alert after the last event by default', () => {
+    const r = runSyn([attention('2026-12-09T03:00:00Z')]);
+    expect(r.decisions.map((d) => `${d.at} ${d.outcome}`)).toEqual([
+      '2026-12-09T03:00:00.000Z held',
+      '2026-12-09T13:00:00.000Z sent',
+    ]);
+  });
+
+  it('keeps it held when `until` is before 8am', () => {
+    const r = runSyn([attention('2026-12-09T03:00:00Z')], { until: '2026-12-09T12:59:59Z' });
+    expect(r.decisions.map((d) => d.outcome)).toEqual(['held']);
+  });
+
+  it('sends it when `until` is exactly 8am', () => {
+    const r = runSyn([attention('2026-12-09T03:00:00Z')], { until: '2026-12-09T13:00:00Z' });
+    expect(r.decisions.map((d) => d.outcome)).toEqual(['held', 'sent']);
+  });
+});
+
+describe('two tracks (synthetic, SPEC D2)', () => {
+  it('sends both shipped back and a later ready', () => {
+    const r = runSyn([ev('box_shipped_back', '2026-12-09T15:00:00Z'), ready('2026-12-09T16:00:00Z')]);
+    expect(imm(r).map((d) => d.email)).toEqual(['shipped', 'ready']);
+  });
+
+  it('drops box received after digitizing has started', () => {
+    const r = runSyn([digitized('2026-12-09T15:00:00Z'), ev('box_received', '2026-12-09T14:00:00Z')]);
+    expect(ofOrder(r)).toEqual(['2026-12-09T15:00:00.000Z dropped stale ord_test received']);
+  });
+
+  it('sends nothing immediate for counted, even after shipped back', () => {
+    const r = runSyn([ev('box_shipped_back', '2026-12-09T15:00:00Z'), counted('2026-12-09T16:00:00Z')]);
+    expect(imm(r).map((d) => d.email)).toEqual(['shipped']);
+  });
+});
+
+describe('feature flags (SPEC D11)', () => {
+  const full = run(realEvents());
+  const sentBy = (r: ReturnType<typeof run>, emails: string[]) =>
+    sends(r).filter((s) => emails.some((e) => s.endsWith(` ${e}`)));
+
+  it('immediate off: no received, ready or shipped; alerts unchanged', () => {
+    const r = run(realEvents(), { flags: { immediate: false } });
+    expect(sentBy(r, ['received', 'ready', 'shipped'])).toEqual([]);
+    expect(sentBy(r, ['attention'])).toEqual(sentBy(full, ['attention']));
+    // 6, not 7: ord_1042's late box_received is dropped as stale before the flag matters.
+    expect(r.decisions.filter((d) => d.reason === 'flag_off')).toHaveLength(6);
+  });
+
+  it('needsAttention off: no alerts, and the other emails unchanged', () => {
+    const r = run(realEvents(), { flags: { needsAttention: false } });
+    expect(sentBy(r, ['attention'])).toEqual([]);
+    expect(sentBy(r, ['received', 'ready', 'shipped'])).toEqual(sentBy(full, ['received', 'ready', 'shipped']));
+    expect(byEvent(r, 'evt_0005')).toEqual(['2026-12-03T04:12:40.000Z dropped flag_off ord_1042 attention evt_0005']);
+  });
+
+  it('needsAttention off: the ready email does not name unrecovered items', () => {
+    const r = runSyn([counted('2026-12-08T15:00:00Z'), attention('2026-12-08T16:00:00Z'), ready('2026-12-10T15:00:00Z')], {
+      flags: { needsAttention: false },
+    });
+    expect(imm(r).map((d) => d.email)).toEqual(['ready']);
+    expect(imm(r)[0]!.message).toMatchObject({ partial: true, unrecovered: [] });
+  });
+
+  it('digest off: immediate emails unchanged', () => {
+    expect(sends(run(realEvents(), { flags: { digest: false } }))).toEqual(sends(full));
+  });
+});
+import { loadEvents, parseEvents, type OrderEvent } from '../src/events.ts';
+
+export const EVENTS_PATH = new URL('../events.json', import.meta.url);
+
+export function realEvents(): OrderEvent[] {
+  return loadEvents(EVENTS_PATH);
+}
+
+let nextId = 1;
+
+/** Builds a valid synthetic event in the raw file format, then parses it. */
+export function ev(
+  type: string,
+  occurredAt: string,
+  data: Record<string, unknown> = {},
+  ids: { order?: string; customer?: string; id?: string } = {},
+): OrderEvent {
+  const [parsed] = parseEvents([
+    {
+      event_id: ids.id ?? `syn_${nextId++}`,
+      order_id: ids.order ?? 'ord_test',
+      customer_id: ids.customer ?? 'cus_77',
+      type,
+      occurred_at: occurredAt,
+      data,
+    },
+  ]);
+  return parsed!;
+}
+
+export const iso = (ms: number) => new Date(ms).toISOString();
+import { existsSync, mkdtempSync, readdirSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { main, type LogEntry } from '../src/cli.ts';
+import { run } from '../src/engine.ts';
+import { EVENTS_PATH, realEvents } from './helpers.ts';
+
+describe('CLI', () => {
+  const out = mkdtempSync(join(tmpdir(), 'order-updates-'));
+  main(['--events', EVENTS_PATH.pathname, '--out', out]);
+  const log: LogEntry[] = JSON.parse(readFileSync(join(out, 'sent-log.json'), 'utf8'));
+  const engine = run(realEvents());
+
+  it('writes one HTML file per email sent: 8 immediate and 9 digests', () => {
+    const files = readdirSync(join(out, 'emails'));
+    expect(files).toHaveLength(17);
+    expect(files.filter((f) => f.includes('_digest_'))).toHaveLength(9);
+    for (const f of files) expect(readFileSync(join(out, 'emails', f), 'utf8').startsWith('<!DOCTYPE html>')).toBe(true);
+  });
+
+  it("writes a sent log that matches the engine's decisions", () => {
+    expect(log.map(({ subject, file, ...d }) => d)).toEqual(engine.decisions.map(({ message, ...d }) => d));
+    for (const d of log.filter((x) => x.outcome === 'sent')) {
+      expect(d.subject).toBeTruthy();
+      expect(existsSync(join(out, d.file!))).toBe(true);
+    }
+  });
+
+  it('writes an index page linking every email', () => {
+    const index = readFileSync(join(out, 'index.html'), 'utf8');
+    for (const d of log.filter((x) => x.file)) expect(index).toContain(`href="${d.file}"`);
+  });
+
+  it('honors --until', () => {
+    const early = mkdtempSync(join(tmpdir(), 'order-updates-'));
+    main(['--events', EVENTS_PATH.pathname, '--out', early, '--until', '2026-12-06T12:00:00Z']);
+    expect(readdirSync(join(early, 'emails'))).toHaveLength(16);
+  });
+});
+import { readFileSync } from 'node:fs';
+import { EVENT_RULES, type EventType } from './rules.ts';
+
+export interface ItemData {
+  itemId: string;
+  format: string;
+  /** Empty when the family didn't label the item. */
+  label: string;
+}
+
+interface Base {
+  eventId: string;
+  orderId: string;
+  customerId: string;
+  /** Milliseconds since the epoch. */
+  occurredAt: number;
+}
+
+export type OrderEvent = Base &
+  (
+    | { type: 'box_received' | 'box_shipped_back' | 'order_quality_checked' | 'order_ready' }
+    | { type: 'items_counted'; counts: Record<string, number> }
+    | { type: 'item_digitized'; item: ItemData }
+    | { type: 'item_needs_attention'; item: ItemData; reason: string }
+  );
+
+/** An event as the system first saw it. */
+export interface ArrivedEvent {
+  event: OrderEvent;
+  /** The latest `occurredAt` seen so far, this event included (SPEC D9). */
+  arrivedAt: number;
+  /** True when the event occurred before something already seen. */
+  late: boolean;
+}
+
+export class EventFormatError extends Error {}
+
+export function loadEvents(path: string | URL): OrderEvent[] {
+  return parseEvents(JSON.parse(readFileSync(path, 'utf8')));
+}
+
+export function parseEvents(json: unknown): OrderEvent[] {
+  if (!Array.isArray(json)) throw new EventFormatError('events: expected a JSON array');
+  return json.map((raw, i) => parseEvent(raw, i));
+}
+
+function parseEvent(raw: unknown, index: number): OrderEvent {
+  const id = isRecord(raw) && typeof raw.event_id === 'string' ? raw.event_id : undefined;
+  const fail = (problem: string): never => {
+    throw new EventFormatError(`events[${index}]${id ? ` (${id})` : ''}: ${problem}`);
+  };
+  if (!isRecord(raw)) return fail('expected an object');
+
+  const str = (obj: Record<string, unknown>, key: string, where = ''): string => {
+    const v = obj[key];
+    if (typeof v !== 'string') return fail(`${where}${key} must be a string`);
+    return v;
+  };
+  const nonEmpty = (obj: Record<string, unknown>, key: string, where = ''): string => {
+    const v = str(obj, key, where);
+    if (v === '') return fail(`${where}${key} must not be empty`);
+    return v;
+  };
+
+  const occurredAtText = nonEmpty(raw, 'occurred_at');
+  const occurredAt = Date.parse(occurredAtText);
+  // Require an explicit zone so the instant is unambiguous.
+  if (Number.isNaN(occurredAt) || !/(Z|[+-]\d\d:\d\d)$/.test(occurredAtText)) {
+    fail(`occurred_at is not an ISO 8601 time with a zone: ${JSON.stringify(occurredAtText)}`);
+  }
+
+  const type = nonEmpty(raw, 'type');
+  if (!Object.hasOwn(EVENT_RULES, type)) fail(`unknown type ${JSON.stringify(type)}`);
+  const data = raw.data ?? {};
+  if (!isRecord(data)) return fail('data must be an object');
+
+  const base: Base = {
+    eventId: nonEmpty(raw, 'event_id'),
+    orderId: nonEmpty(raw, 'order_id'),
+    customerId: nonEmpty(raw, 'customer_id'),
+    occurredAt,
+  };
+  const item = (): ItemData => ({
+    itemId: nonEmpty(data, 'item_id', 'data.'),
+    format: nonEmpty(data, 'format', 'data.'),
+    label: typeof data.label === 'string' ? data.label.trim() : '',
+  });
+
+  switch (type as EventType) {
+    case 'items_counted': {
+      const counts = data.counts;
+      if (!isRecord(counts)) return fail('data.counts must be an object');
+      for (const [format, n] of Object.entries(counts)) {
+        if (!Number.isInteger(n) || (n as number) < 0) {
+          fail(`data.counts.${format} must be a whole number`);
+        }
+      }
+      return { ...base, type: 'items_counted', counts: counts as Record<string, number> };
+    }
+    case 'item_digitized':
+      return { ...base, type: 'item_digitized', item: item() };
+    case 'item_needs_attention':
+      return { ...base, type: 'item_needs_attention', item: item(), reason: nonEmpty(data, 'reason', 'data.') };
+    default:
+      return { ...base, type: type as 'box_received' };
+  }
+}
+
+export interface Deduped {
+  unique: OrderEvent[];
+  /** Every later copy of an event_id, in file order. */
+  duplicates: { event: OrderEvent; identical: boolean }[];
+}
+
+/** Keeps the first event with each event_id (SPEC rule: never the same update twice). */
+export function dedupe(events: OrderEvent[]): Deduped {
+  const first = new Map<string, OrderEvent>();
+  const unique: OrderEvent[] = [];
+  const duplicates: Deduped['duplicates'] = [];
+  for (const event of events) {
+    const kept = first.get(event.eventId);
+    if (kept) {
+      duplicates.push({ event, identical: JSON.stringify(kept) === JSON.stringify(event) });
+    } else {
+      first.set(event.eventId, event);
+      unique.push(event);
+    }
+  }
+  return { unique, duplicates };
+}
+
+/**
+ * File order is arrival order. The data has no arrival time, so an event's
+ * arrival is the latest occurred_at seen so far (SPEC D9).
+ */
+export function withArrival(events: OrderEvent[]): ArrivedEvent[] {
+  let clock = -Infinity;
+  return events.map((event) => {
+    const late = event.occurredAt < clock;
+    clock = Math.max(clock, event.occurredAt);
+    return { event, arrivedAt: clock, late };
+  });
+}
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+[
+  {"event_id": "evt_0112", "order_id": "ord_2001", "customer_id": "cus_88", "type": "box_received", "occurred_at": "2026-11-30T16:45:00Z", "data": {}},
+  {"event_id": "evt_0113", "order_id": "ord_2001", "customer_id": "cus_88", "type": "items_counted", "occurred_at": "2026-11-30T21:10:00Z", "data": {"counts": {"VHS": 8, "MiniDV": 2}}},
+  {"event_id": "evt_0114", "order_id": "ord_2001", "customer_id": "cus_88", "type": "item_digitized", "occurred_at": "2026-12-01T15:00:00Z", "data": {"item_id": "itm_1", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0115", "order_id": "ord_2001", "customer_id": "cus_88", "type": "item_digitized", "occurred_at": "2026-12-01T16:22:00Z", "data": {"item_id": "itm_2", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0116", "order_id": "ord_2001", "customer_id": "cus_88", "type": "item_digitized", "occurred_at": "2026-12-01T17:46:00Z", "data": {"item_id": "itm_3", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0002", "order_id": "ord_1042", "customer_id": "cus_77", "type": "items_counted", "occurred_at": "2026-12-01T18:40:05Z", "data": {"counts": {"VHS": 4, "8mm film": 1, "photos": 1}}},
+  {"event_id": "evt_0117", "order_id": "ord_2001", "customer_id": "cus_88", "type": "item_digitized", "occurred_at": "2026-12-01T18:41:00Z", "data": {"item_id": "itm_4", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0118", "order_id": "ord_2001", "customer_id": "cus_88", "type": "item_digitized", "occurred_at": "2026-12-01T19:45:00Z", "data": {"item_id": "itm_5", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0119", "order_id": "ord_2001", "customer_id": "cus_88", "type": "item_digitized", "occurred_at": "2026-12-01T20:15:00Z", "data": {"item_id": "itm_6", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0120", "order_id": "ord_2001", "customer_id": "cus_88", "type": "item_digitized", "occurred_at": "2026-12-01T21:27:00Z", "data": {"item_id": "itm_7", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0121", "order_id": "ord_2001", "customer_id": "cus_88", "type": "item_digitized", "occurred_at": "2026-12-01T22:23:00Z", "data": {"item_id": "itm_8", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0122", "order_id": "ord_2001", "customer_id": "cus_88", "type": "item_digitized", "occurred_at": "2026-12-01T23:03:00Z", "data": {"item_id": "itm_9", "format": "MiniDV", "label": ""}},
+  {"event_id": "evt_0123", "order_id": "ord_2001", "customer_id": "cus_88", "type": "item_digitized", "occurred_at": "2026-12-02T00:04:00Z", "data": {"item_id": "itm_10", "format": "MiniDV", "label": ""}},
+  {"event_id": "evt_0003", "order_id": "ord_1042", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-02T14:10:00Z", "data": {"item_id": "itm_1", "format": "VHS", "label": "Christmas 1994"}},
+  {"event_id": "evt_0004", "order_id": "ord_1042", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-02T15:01:00Z", "data": {"item_id": "itm_2", "format": "VHS", "label": "Beach '91"}},
+  {"event_id": "evt_0004", "order_id": "ord_1042", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-02T15:01:00Z", "data": {"item_id": "itm_2", "format": "VHS", "label": "Beach '91"}},
+  {"event_id": "evt_0125", "order_id": "ord_2001", "customer_id": "cus_88", "type": "order_ready", "occurred_at": "2026-12-02T15:10:00Z", "data": {}},
+  {"event_id": "evt_0125", "order_id": "ord_2001", "customer_id": "cus_88", "type": "order_ready", "occurred_at": "2026-12-02T15:10:00Z", "data": {}},
+  {"event_id": "evt_0006", "order_id": "ord_1042", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-02T17:04:00Z", "data": {"item_id": "itm_4", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0007", "order_id": "ord_1042", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-02T19:04:00Z", "data": {"item_id": "itm_5", "format": "8mm film", "label": "Dad's films"}},
+  {"event_id": "evt_0124", "order_id": "ord_2001", "customer_id": "cus_88", "type": "order_quality_checked", "occurred_at": "2026-12-02T14:00:00Z", "data": {}},
+  {"event_id": "evt_0008", "order_id": "ord_1042", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-02T20:46:00Z", "data": {"item_id": "itm_6", "format": "photos", "label": "Shoebox, 212 prints"
+  {"event_id": "evt_0005", "order_id": "ord_1042", "customer_id": "cus_77", "type": "item_needs_attention", "occurred_at": "2026-12-03T04:12:40Z", "data": {"item_id": "itm_3", "format": "VHS", "label": "Wedding", "reason
+  {"event_id": "evt_0013", "order_id": "ord_1043", "customer_id": "cus_77", "type": "box_received", "occurred_at": "2026-12-03T14:00:12Z", "data": {}},
+  {"event_id": "evt_0126", "order_id": "ord_2001", "customer_id": "cus_88", "type": "box_shipped_back", "occurred_at": "2026-12-03T17:30:00Z", "data": {}},
+  {"event_id": "evt_0014", "order_id": "ord_1043", "customer_id": "cus_77", "type": "items_counted", "occurred_at": "2026-12-03T19:20:45Z", "data": {"counts": {"VHS": 120, "8mm film": 12, "photos": 10}}},
+  {"event_id": "evt_0009", "order_id": "ord_1042", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-03T20:05:31Z", "data": {"item_id": "itm_3", "format": "VHS", "label": "Wedding"}},
+  {"event_id": "evt_0010", "order_id": "ord_1042", "customer_id": "cus_77", "type": "order_quality_checked", "occurred_at": "2026-12-04T13:00:00Z", "data": {}},
+  {"event_id": "evt_0015", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-04T13:05:00Z", "data": {"item_id": "itm_96", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0016", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-04T13:23:00Z", "data": {"item_id": "itm_48", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0017", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-04T13:43:00Z", "data": {"item_id": "itm_44", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0018", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-04T13:55:00Z", "data": {"item_id": "itm_110", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0019", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-04T14:07:00Z", "data": {"item_id": "itm_140", "format": "photos", "label": ""}},
+  {"event_id": "evt_0020", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-04T14:17:00Z", "data": {"item_id": "itm_56", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0021", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-04T14:30:00Z", "data": {"item_id": "itm_7", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0011", "order_id": "ord_1042", "customer_id": "cus_77", "type": "order_ready", "occurred_at": "2026-12-04T14:30:00Z", "data": {}},
+  {"event_id": "evt_0022", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-04T14:50:00Z", "data": {"item_id": "itm_72", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0023", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-04T14:59:00Z", "data": {"item_id": "itm_122", "format": "8mm film", "label": ""}},
+  {"event_id": "evt_0024", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-04T15:18:00Z", "data": {"item_id": "itm_113", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0025", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-04T15:27:00Z", "data": {"item_id": "itm_71", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0001", "order_id": "ord_1042", "customer_id": "cus_77", "type": "box_received", "occurred_at": "2026-12-01T15:02:11Z", "data": {}},
+  {"event_id": "evt_0026", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-04T15:39:00Z", "data": {"item_id": "itm_141", "format": "photos", "label": ""}},
+  {"event_id": "evt_0027", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-04T15:50:00Z", "data": {"item_id": "itm_63", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0028", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-04T16:12:00Z", "data": {"item_id": "itm_20", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0029", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-04T16:31:00Z", "data": {"item_id": "itm_74", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0030", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-04T16:42:00Z", "data": {"item_id": "itm_73", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0031", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-04T17:01:00Z", "data": {"item_id": "itm_70", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0032", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-04T17:12:00Z", "data": {"item_id": "itm_135", "format": "photos", "label": ""}},
+  {"event_id": "evt_0033", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-04T17:22:00Z", "data": {"item_id": "itm_11", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0034", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-04T17:40:00Z", "data": {"item_id": "itm_27", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0035", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-04T18:02:00Z", "data": {"item_id": "itm_13", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0036", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-04T18:12:00Z", "data": {"item_id": "itm_81", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0037", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-04T18:31:00Z", "data": {"item_id": "itm_85", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0038", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-04T18:44:00Z", "data": {"item_id": "itm_79", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0039", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-04T19:04:00Z", "data": {"item_id": "itm_60", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0040", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-04T19:19:00Z", "data": {"item_id": "itm_46", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0041", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-04T19:31:00Z", "data": {"item_id": "itm_36", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0042", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-04T19:47:00Z", "data": {"item_id": "itm_120", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0043", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-04T20:03:00Z", "data": {"item_id": "itm_142", "format": "photos", "label": ""}},
+  {"event_id": "evt_0044", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-04T20:21:00Z", "data": {"item_id": "itm_90", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0045", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-04T20:42:00Z", "data": {"item_id": "itm_57", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0046", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-04T20:59:00Z", "data": {"item_id": "itm_50", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0047", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-04T21:09:00Z", "data": {"item_id": "itm_95", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0048", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-04T21:21:00Z", "data": {"item_id": "itm_117", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0049", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-04T21:37:00Z", "data": {"item_id": "itm_99", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0050", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-04T21:50:00Z", "data": {"item_id": "itm_83", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0051", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-04T22:01:00Z", "data": {"item_id": "itm_115", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0052", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-04T22:13:00Z", "data": {"item_id": "itm_97", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0053", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-04T22:31:00Z", "data": {"item_id": "itm_67", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0054", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-04T22:41:00Z", "data": {"item_id": "itm_62", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0111", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_needs_attention", "occurred_at": "2026-12-05T02:31:09Z", "data": {"item_id": "itm_88", "format": "VHS", "label": "", "reason": "ca
+  {"event_id": "evt_0055", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-05T13:30:00Z", "data": {"item_id": "itm_77", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0056", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-05T13:39:00Z", "data": {"item_id": "itm_69", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0057", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-05T13:55:00Z", "data": {"item_id": "itm_114", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0058", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-05T14:03:00Z", "data": {"item_id": "itm_91", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0059", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-05T14:18:00Z", "data": {"item_id": "itm_16", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0060", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-05T14:29:00Z", "data": {"item_id": "itm_137", "format": "photos", "label": ""}},
+  {"event_id": "evt_0061", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-05T14:38:00Z", "data": {"item_id": "itm_129", "format": "8mm film", "label": ""}},
+  {"event_id": "evt_0062", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-05T14:56:00Z", "data": {"item_id": "itm_1", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0063", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-05T15:07:00Z", "data": {"item_id": "itm_107", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0064", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-05T15:26:00Z", "data": {"item_id": "itm_66", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0065", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-05T15:45:00Z", "data": {"item_id": "itm_21", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0066", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-05T15:58:00Z", "data": {"item_id": "itm_55", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0012", "order_id": "ord_1042", "customer_id": "cus_77", "type": "box_shipped_back", "occurred_at": "2026-12-05T16:00:00Z", "data": {}},
+  {"event_id": "evt_0067", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-05T16:15:00Z", "data": {"item_id": "itm_82", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0068", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-05T16:25:00Z", "data": {"item_id": "itm_78", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0067", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-05T16:15:00Z", "data": {"item_id": "itm_82", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0069", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-05T16:45:00Z", "data": {"item_id": "itm_138", "format": "photos", "label": ""}},
+  {"event_id": "evt_0070", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-05T17:02:00Z", "data": {"item_id": "itm_104", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0071", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-05T17:14:00Z", "data": {"item_id": "itm_109", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0072", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-05T17:29:00Z", "data": {"item_id": "itm_6", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0073", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-05T17:50:00Z", "data": {"item_id": "itm_43", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0074", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-05T18:04:00Z", "data": {"item_id": "itm_87", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0075", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-05T18:17:00Z", "data": {"item_id": "itm_33", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0076", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-05T18:38:00Z", "data": {"item_id": "itm_22", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0077", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-05T18:55:00Z", "data": {"item_id": "itm_92", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0078", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-05T19:06:00Z", "data": {"item_id": "itm_106", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0078", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-05T19:06:00Z", "data": {"item_id": "itm_106", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0079", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-05T19:23:00Z", "data": {"item_id": "itm_98", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0081", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-05T19:56:00Z", "data": {"item_id": "itm_53", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0082", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-05T20:15:00Z", "data": {"item_id": "itm_108", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0084", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-05T20:32:00Z", "data": {"item_id": "itm_45", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0085", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-05T20:46:00Z", "data": {"item_id": "itm_131", "format": "8mm film", "label": ""}},
+  {"event_id": "evt_0087", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-05T21:04:00Z", "data": {"item_id": "itm_125", "format": "8mm film", "label": ""}},
+  {"event_id": "evt_0088", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-05T21:25:00Z", "data": {"item_id": "itm_38", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0088", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-05T21:25:00Z", "data": {"item_id": "itm_38", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0080", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-05T19:37:00Z", "data": {"item_id": "itm_35", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0089", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-05T21:41:00Z", "data": {"item_id": "itm_133", "format": "photos", "label": ""}},
+  {"event_id": "evt_0089", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-05T21:41:00Z", "data": {"item_id": "itm_133", "format": "photos", "label": ""}},
+  {"event_id": "evt_0090", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-05T21:57:00Z", "data": {"item_id": "itm_124", "format": "8mm film", "label": ""}},
+  {"event_id": "evt_0091", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-05T22:18:00Z", "data": {"item_id": "itm_116", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0092", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-05T22:38:00Z", "data": {"item_id": "itm_127", "format": "8mm film", "label": ""}},
+  {"event_id": "evt_0083", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-05T20:23:00Z", "data": {"item_id": "itm_12", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0086", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-05T20:54:00Z", "data": {"item_id": "itm_39", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0093", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-06T13:24:00Z", "data": {"item_id": "itm_64", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0093", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-06T13:24:00Z", "data": {"item_id": "itm_64", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0094", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-06T13:38:00Z", "data": {"item_id": "itm_42", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0095", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-06T13:51:00Z", "data": {"item_id": "itm_59", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0096", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-06T14:09:00Z", "data": {"item_id": "itm_132", "format": "8mm film", "label": ""}},
+  {"event_id": "evt_0097", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-06T14:18:00Z", "data": {"item_id": "itm_93", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0098", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-06T14:38:00Z", "data": {"item_id": "itm_14", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0099", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-06T14:53:00Z", "data": {"item_id": "itm_47", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0100", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-06T15:01:00Z", "data": {"item_id": "itm_118", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0101", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-06T15:12:00Z", "data": {"item_id": "itm_80", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0102", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-06T15:22:00Z", "data": {"item_id": "itm_30", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0103", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-06T15:40:00Z", "data": {"item_id": "itm_18", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0104", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-06T15:53:00Z", "data": {"item_id": "itm_105", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0105", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-06T16:01:00Z", "data": {"item_id": "itm_103", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0106", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-06T16:19:00Z", "data": {"item_id": "itm_101", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0107", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-06T16:34:00Z", "data": {"item_id": "itm_26", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0107", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-06T16:34:00Z", "data": {"item_id": "itm_26", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0108", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-06T16:53:00Z", "data": {"item_id": "itm_139", "format": "photos", "label": ""}},
+  {"event_id": "evt_0109", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-06T17:13:00Z", "data": {"item_id": "itm_4", "format": "VHS", "label": ""}},
+  {"event_id": "evt_0110", "order_id": "ord_1043", "customer_id": "cus_77", "type": "item_digitized", "occurred_at": "2026-12-06T17:26:00Z", "data": {"item_id": "itm_130", "format": "8mm film", "label": ""}}
+]
+BRIEF.md
+README.md
+SPEC.md
+ai-checks.md
+events.json
+node_modules
+out
+package-lock.json
+package.json
+src
+test
+transcripts
+tsconfig.json
+emails
+index.html
+sent-log.json
+v24.13.0

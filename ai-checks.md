@@ -26,3 +26,11 @@
 
 - Claude caught a case where all the items could be done digitizing before we had received a ready event, so the digest email would imply the order was ready when it might not be. Fixed by adjusting the wording for that case to acknowledge the actual state.
 - Claude added out/index.html during slice 3 without being asked. I had planned to create something like this to provide an easy way to see the output, but apparently Claude can sometimes read minds.
+
+## Customer email choices
+
+- Claude recommended following a "ready only" customer's choice literally, so they'd never get the email about their moldy tape. I overruled that: needs-attention emails always go out, whatever the customer chose.
+- Claude pointed out that a customer without the digest would hear a tape was broken, but not that it was fixed until the order was ready. We ended up creating a new "resolved" email with the same permissions as the needs-attention emails.
+- Claude found an older gap that affected every customer: if a tape was recovered after the ready email said we couldn't save it, nobody was told. Fixed with the same "resolved" email.
+- Claude found one more case where the good news got lost (digest on, ready emails off, tape digitized and order ready on the same day), and said it didn't need to hold up the commit. I had it fixed first, because the feature felt incomplete without it.
+- Claude caught that the received email and the digest promised follow-up emails the customer might have turned off. Fixed by only making the promise when that email is on.

@@ -1,0 +1,821 @@
+// The rules: what each event means for an order, and what the family hears
+// about it, and when. Everything a product decision can change lives here.
+// See SPEC.md for the reasoning behind each entry.
+
+import type { ImmediateMessage } from './messages.ts';
+
+// ---------------------------------------------------------------------------
+// Time zones (SPEC D10)
+// ---------------------------------------------------------------------------
+
+/** The facility's zone: digests go out at its end of day. */
+export const FACILITY_TIME_ZONE = 'America/Chicago';
+
+/**
+ * ASSUMPTION: the data carries no customer time zone. These were assigned by
+ * hand for the work sample. A real build needs a source for this.
+ */
+export const CUSTOMER_TIME_ZONES: Record<string, string> = {
+  cus_77: 'America/New_York',
+  cus_88: 'America/Los_Angeles',
+};
+
+/** Used when a customer has no known zone. Marked as a fallback so support can see it. */
+export const FALLBACK_TIME_ZONE = FACILITY_TIME_ZONE;
+
+// ---------------------------------------------------------------------------
+// Tracks (SPEC D1, D2)
+//
+// "Received" comes before everything. After it, the box (physical) and the
+// memories (digital) move independently. Steps only move forward.
+// ---------------------------------------------------------------------------
+
+export const PHYSICAL_STEPS = ['none', 'counted', 'shipped_back'] as const;
+export const DIGITAL_STEPS = ['none', 'digitizing', 'quality_checked', 'ready'] as const;
+
+export type PhysicalStep = (typeof PHYSICAL_STEPS)[number];
+export type DigitalStep = (typeof DIGITAL_STEPS)[number];
+
+export type TrackRule =
+  /** "Received": step 0 of both tracks. Stale once either track has moved past it. */
+  | { track: 'shared' }
+  /** A step on the physical track. Stale once the track has reached `staleFrom`. */
+  | { track: 'physical'; step: PhysicalStep; staleFrom?: PhysicalStep }
+  /** A step on the digital track. Stale once the track has reached `staleFrom`. */
+  | { track: 'digital'; step: DigitalStep; staleFrom?: DigitalStep }
+  /** About one item, not the order. No track step. */
+  | { track: 'item' };
+
+// On top of the track checks: any event about an item (item_digitized,
+// item_needs_attention) is stale once that item is already digitized.
+
+// ---------------------------------------------------------------------------
+// What the family hears (SPEC rules table)
+// ---------------------------------------------------------------------------
+
+/** Feature flags, split by risk (BRIEF "Rollout"). Each can be turned off alone. */
+export interface Flags {
+  /** Box received, memories ready, originals shipped back. */
+  immediate: boolean;
+  /** The needs-attention email, and the "couldn't recover" part of the ready email. */
+  needsAttention: boolean;
+  /** The daily digest. */
+  digest: boolean;
+}
+
+export const FLAGS: Flags = { immediate: true, needsAttention: true, digest: true };
+
+export type ImmediateEmail = 'received' | 'shipped' | 'ready' | 'attention';
+
+export type SendRule =
+  /** Its own email right away (once per dedupe key). Bad news may wait overnight. */
+  | { send: 'immediate'; email: ImmediateEmail; flag: keyof Flags }
+  /** Folded into the next 6pm digest. */
+  | { send: 'digest' }
+  /** Never shown to the family. */
+  | { send: 'never'; why: string };
+
+export type EventRule = TrackRule & SendRule;
+
+export const EVENT_RULES = {
+  box_received: { track: 'shared', send: 'immediate', email: 'received', flag: 'immediate' },
+  items_counted: { track: 'physical', step: 'counted', staleFrom: 'shipped_back', send: 'digest' },
+  box_shipped_back: { track: 'physical', step: 'shipped_back', send: 'immediate', email: 'shipped', flag: 'immediate' },
+  item_digitized: { track: 'digital', step: 'digitizing', staleFrom: 'ready', send: 'digest' },
+  order_quality_checked: { track: 'digital', step: 'quality_checked', send: 'never', why: 'internal' },
+  order_ready: { track: 'digital', step: 'ready', send: 'immediate', email: 'ready', flag: 'immediate' },
+  item_needs_attention: { track: 'item', send: 'immediate', email: 'attention', flag: 'needsAttention' },
+} as const satisfies Record<string, EventRule>;
+
+/**
+ * Which emails carry bad news, judged on the message about to go out. Bad
+ * news that would arrive overnight waits (SPEC D3), wherever it appears.
+ */
+export const CARRIES_BAD_NEWS: Record<ImmediateEmail, (m: ImmediateMessage) => boolean> = {
+  attention: () => true,
+  ready: (m) => m.email === 'ready' && m.unrecovered.length > 0,
+  received: () => false,
+  shipped: () => false,
+};
+
+/**
+ * When held emails are released at the same moment, lower goes first. The
+ * ready email goes before alerts, so an alert for an item it already names
+ * is dropped instead of repeating the bad news (SPEC D4).
+ */
+export const RELEASE_ORDER: Record<ImmediateEmail | 'digest', number> = {
+  ready: 0,
+  attention: 1,
+  received: 2,
+  shipped: 2,
+  digest: 3, // last, so it reflects anything released at the same moment
+};
+
+/**
+ * Bad news that arrives overnight, customer-local, waits until `endHour`
+ * (SPEC D3). On arrival at or after startHour, or before endHour, it's held.
+ * At release it's checked again (SPEC D4).
+ */
+export const OVERNIGHT = { startHour: 21, endHour: 8 };
+
+/** What the family is told about each needs-attention reason. Warm, no fault. */
+export const ATTENTION_REASONS: Record<string, string> = {
+  tape_broken_repairing:
+    "The tape inside has snapped. Our team is repairing it by hand, and we'll keep going as soon as it's mended.",
+  cannot_play_mold:
+    "We found mold on the tape, so we can't play it safely right now. Playing it could damage it further, so we've paused while we work out the safest next step.",
+};
+export const ATTENTION_REASON_FALLBACK =
+  'It needs a closer look from our team before we can carry on.';
+
+/** The ask in every email about an item in trouble (BRIEF "What support needs"). */
+export const HELP_ASK = 'Reply or call us so we can help.';
+
+/** How unlabeled items are named: [one, many] (SPEC D8). */
+export const FORMAT_NOUNS: Record<string, [string, string]> = {
+  VHS: ['VHS tape', 'VHS tapes'],
+  MiniDV: ['MiniDV tape', 'MiniDV tapes'],
+  '8mm film': ['reel of 8mm film', 'reels of 8mm film'],
+  photos: ['photo batch', 'photo batches'],
+};
+export const FORMAT_NOUN_FALLBACK: [string, string] = ['item', 'items'];
+
+// ---------------------------------------------------------------------------
+// Daily digest (SPEC D5-D7)
+// ---------------------------------------------------------------------------
+
+/**
+ * One digest per order per day, at the facility's end of day, covering news
+ * that arrived since the previous cutoff. Only sent if there's fresh news.
+ */
+export const DIGEST = { hour: 18, timeZone: FACILITY_TIME_ZONE };
+
+/** The steps the digest shows, in order. Quality checked is internal, so it isn't here. */
+export const TRACKER_STEPS = [
+  { label: 'Box received', track: 'shared' },
+  { label: 'Items counted', track: 'physical', step: 'counted' },
+  /** `ongoing`: shown as in progress while the track is on this step. */
+  { label: 'Digitizing', track: 'digital', step: 'digitizing', ongoing: true },
+  { label: 'Memories ready', track: 'digital', step: 'ready' },
+  { label: 'Originals shipped back', track: 'physical', step: 'shipped_back' },
+] as const satisfies readonly (
+  | { label: string; track: 'shared' }
+  | { label: string; track: 'physical'; step: PhysicalStep }
+  | { label: string; track: 'digital'; step: DigitalStep; ongoing?: boolean }
+)[];
+
+export type EventType = keyof typeof EVENT_RULES;
+export const EVENT_TYPES = Object.keys(EVENT_RULES) as EventType[];
+// Replays events in arrival order and decides what each family hears, and
+// when. The rules themselves are data in rules.ts. This file only applies them.
+
+import type { OrderEvent } from './events.ts';
+import type { DigestMessage, EmailKind, ImmediateMessage, ItemRef, Message } from './messages.ts';
+import {
+  CARRIES_BAD_NEWS,
+  DIGEST,
+  EVENT_RULES,
+  FLAGS,
+  OVERNIGHT,
+  RELEASE_ORDER,
+  type EventRule,
+  type Flags,
+  type ImmediateEmail,
+} from './rules.ts';
+import { applyEvent, isBehindTrack, isStale, newOrder, progress, tracker, type OrderState } from './state.ts';
+import { customerTimeZone, localDate, nextLocalTime, wallTime } from './time.ts';
+
+export type DropReason =
+  | 'duplicate' // same event_id seen before
+  | 'invalid' // inconsistent with earlier events (see `detail`); skipped, the run carries on
+  | 'stale' // behind where the order already is (SPEC D2); for a digest, all its news went stale (D6)
+  | 'internal' // never shown to families (quality checked)
+  | 'flag_off' // its feature flag is off (SPEC D11)
+  | 'already_sent' // that update already went out
+  | 'resolved' // held alert: the item was digitized before 8am (SPEC D4)
+  | 'covered_by_ready'; // held alert: the ready email already named the item (SPEC D4)
+
+/** One line of the sent log (SPEC D12). */
+export interface Decision {
+  /** When the decision was made, ISO 8601 UTC. For a send, when it goes out. */
+  at: string;
+  outcome: 'sent' | 'held' | 'dropped';
+  reason?: DropReason | 'overnight';
+  orderId: string;
+  customerId: string;
+  /** The event behind the decision. */
+  eventId?: string;
+  email?: EmailKind;
+  /** Never the same key twice among sends. */
+  key?: string;
+  /** For held alerts: when they'll be checked again. */
+  releaseAt?: string;
+  /** Why an event was invalid. */
+  detail?: string;
+  /** The customer had no known time zone; the fallback was used (SPEC D10). */
+  timeZoneFallback?: true;
+  /** What was sent, captured at send time. */
+  message?: Message;
+}
+
+export interface RunOptions {
+  flags?: Partial<Flags>;
+  /**
+   * Fire timers due up to this time after the last event (SPEC D9). Defaults
+   * to the first 6pm Central cutoff at or after the last arrival.
+   */
+  until?: string | number;
+}
+
+export interface RunResult {
+  decisions: Decision[];
+  sent: Decision[];
+  orders: Map<string, OrderState>;
+}
+
+type ImmediateRule = Extract<EventRule, { send: 'immediate' }>;
+
+type Timer = { at: number; seq: number } & (
+  /** A held update, checked again and sent (or dropped) when it fires. */
+  | { kind: 'release'; event: OrderEvent; rule: ImmediateRule }
+  /** An order's 6pm digest cutoff. */
+  | { kind: 'digest'; orderId: string }
+);
+
+/** What has been said to each order's family so far. */
+interface Notified {
+  sentKeys: Set<string>;
+  /** Items the ready email named as couldn't be recovered. */
+  namedInReady: Set<string>;
+  /** Items whose needs-attention email went out. */
+  attentionSent: Set<string>;
+  /** Digest news that arrived since the last cutoff, and whether a cutoff is scheduled. */
+  digestNews: OrderEvent[];
+  digestScheduled: boolean;
+}
+
+export function run(events: OrderEvent[], options: RunOptions = {}): RunResult {
+  return new Engine(options).run(events);
+}
+
+class Engine {
+  private readonly flags: Flags;
+  private readonly until: number | undefined;
+  private clock = -Infinity;
+  private seq = 0;
+  private readonly seenIds = new Set<string>();
+  private readonly orders = new Map<string, OrderState>();
+  private readonly notified = new Map<string, Notified>();
+  private timers: Timer[] = [];
+  private readonly decisions: Decision[] = [];
+
+  constructor(options: RunOptions) {
+    this.flags = { ...FLAGS, ...options.flags };
+    this.until = options.until === undefined ? undefined : toMs(options.until);
+  }
+
+  run(events: OrderEvent[]): RunResult {
+    for (const event of events) this.receive(event);
+    if (this.clock > -Infinity) {
+      this.fireTimers(this.until ?? nextLocalTime(this.clock, DIGEST.timeZone, DIGEST.hour), true);
+    }
+    return {
+      decisions: this.decisions,
+      sent: this.decisions.filter((d) => d.outcome === 'sent'),
+      orders: this.orders,
+    };
+  }
+
+  /** The replay loop, one event at a time (SPEC "Order state model"). */
+  private receive(event: OrderEvent): void {
+    if (this.seenIds.has(event.eventId)) {
+      this.log(event, { outcome: 'dropped', reason: 'duplicate', eventId: event.eventId });
+      return;
+    }
+    this.seenIds.add(event.eventId);
+    // One bad event must not stop every other family's emails.
+    const known = this.orders.get(event.orderId);
+    if (known && known.customerId !== event.customerId) {
+      const detail = `order ${event.orderId} belongs to ${known.customerId}, not ${event.customerId}`;
+      this.log(event, { outcome: 'dropped', reason: 'invalid', eventId: event.eventId, detail });
+      return;
+    }
+    const order = this.order(event);
+    this.clock = Math.max(this.clock, event.occurredAt);
+    this.fireTimers(this.clock, false);
+
+    const stale = isStale(order, event);
+    applyEvent(order, event);
+
+    const rule: EventRule = EVENT_RULES[event.type];
+    switch (rule.send) {
+      case 'never':
+        this.log(order, { outcome: 'dropped', reason: 'internal', eventId: event.eventId });
+        return;
+      case 'digest': {
+        if (stale) return;
+        const n = this.notifiedFor(order);
+        n.digestNews.push(event);
+        if (!n.digestScheduled) {
+          // The window is (previous cutoff, this cutoff]: an event at exactly 6pm makes that day's digest.
+          const at = nextLocalTime(this.clock, DIGEST.timeZone, DIGEST.hour);
+          this.timers.push({ at, seq: this.seq++, kind: 'digest', orderId: order.orderId });
+          n.digestScheduled = true;
+        }
+        return;
+      }
+      case 'immediate': {
+        const base = { eventId: event.eventId, email: rule.email };
+        if (stale) return this.log(order, { ...base, outcome: 'dropped', reason: 'stale' });
+        if (!this.flags[rule.flag]) return this.log(order, { ...base, outcome: 'dropped', reason: 'flag_off' });
+        const { timeZone } = customerTimeZone(order.customerId);
+        if (CARRIES_BAD_NEWS[rule.email](this.compose(order, event, rule.email)) && isOvernight(this.clock, timeZone)) {
+          const releaseAt = nextLocalTime(this.clock, timeZone, OVERNIGHT.endHour);
+          this.timers.push({ at: releaseAt, seq: this.seq++, kind: 'release', event, rule });
+          return this.log(order, { ...base, outcome: 'held', reason: 'overnight', releaseAt: iso(releaseAt) });
+        }
+        return this.deliver(order, event, rule, this.clock);
+      }
+    }
+  }
+
+  /** Last checks, then send (SPEC D4: the same checks run at release). */
+  private deliver(order: OrderState, event: OrderEvent, rule: ImmediateRule, at: number): void {
+    const n = this.notifiedFor(order);
+    const { email } = rule;
+    const key = dedupeKey(email, event);
+    const base = { eventId: event.eventId, email, key };
+    const drop = (reason: DropReason) => this.log(order, { ...base, outcome: 'dropped', reason }, at);
+
+    if (!this.flags[rule.flag]) return drop('flag_off');
+    if ('item' in event) {
+      if (order.items.get(event.item.itemId)?.status === 'digitized') return drop('resolved');
+      if (n.namedInReady.has(event.item.itemId)) return drop('covered_by_ready');
+    }
+    if (n.sentKeys.has(key)) return drop('already_sent');
+
+    const message = this.compose(order, event, email);
+    n.sentKeys.add(key);
+    if (message.email === 'attention') n.attentionSent.add(message.item.itemId);
+    if (message.email === 'ready') for (const i of message.unrecovered) n.namedInReady.add(i.itemId);
+    this.log(order, { ...base, outcome: 'sent', message }, at);
+  }
+
+  /** The 6pm cutoff for one order (SPEC D5, D6, D7). */
+  private sendDigest(order: OrderState, at: number): void {
+    const n = this.notifiedFor(order);
+    const news = n.digestNews;
+    n.digestNews = [];
+    n.digestScheduled = false;
+
+    const date = localDate(at, DIGEST.timeZone);
+    const key = `digest:${order.orderId}:${date}`;
+    const base = { email: 'digest' as const, key };
+    const drop = (reason: DropReason) => this.log(order, { ...base, outcome: 'dropped', reason }, at);
+
+    // News fresh on arrival can go stale by 6pm: digitizing after ready.
+    const fresh = news.filter((e) => !isBehindTrack(order, e.type));
+    if (fresh.length === 0) return drop('stale');
+    if (!this.flags.digest) return drop('flag_off');
+    if (n.sentKeys.has(key)) return drop('already_sent');
+
+    const ref = (itemId: string): ItemRef => {
+      const { format, label } = order.items.get(itemId)!;
+      return { itemId, format, label };
+    };
+    const digitized = fresh.flatMap((e) => ('item' in e ? [ref(e.item.itemId)] : []));
+    const counted = fresh.some((e) => 'counts' in e);
+    const message: DigestMessage = {
+      orderId: order.orderId,
+      customerId: order.customerId,
+      email: 'digest',
+      date,
+      progress: progress(order),
+      ...(counted ? { counted: { ...order.expected } } : {}),
+      digitized,
+      goodNews: digitized.filter((i) => n.attentionSent.has(i.itemId)),
+      // Attention content: hidden with its flag, like the ready email's list (SPEC D11).
+      lookingAfter: this.flags.needsAttention
+        ? [...order.items.values()].filter((i) => i.status === 'needs_attention' && n.attentionSent.has(i.itemId)).length
+        : 0,
+      tracker: tracker(order),
+    };
+    n.sentKeys.add(key);
+    this.log(order, { ...base, outcome: 'sent', message }, at);
+  }
+
+  /** Builds the message from the order as it is at send time. */
+  private compose(order: OrderState, event: OrderEvent, email: ImmediateEmail): ImmediateMessage {
+    const ids = { orderId: order.orderId, customerId: order.customerId };
+    switch (email) {
+      case 'received':
+      case 'shipped':
+        return { ...ids, email };
+      case 'ready': {
+        const stuck: ItemRef[] = [...order.items.values()]
+          .filter((i) => i.status === 'needs_attention')
+          .map(({ itemId, format, label }) => ({ itemId, format, label }));
+        // SPEC D13, D11: naming them is attention content; the partial lead line is not.
+        return { ...ids, email, partial: stuck.length > 0, unrecovered: this.flags.needsAttention ? stuck : [] };
+      }
+      case 'attention': {
+        if (event.type !== 'item_needs_attention') throw new Error(`attention email from ${event.type}`);
+        const item = order.items.get(event.item.itemId);
+        return {
+          ...ids,
+          email,
+          item: { itemId: event.item.itemId, format: event.item.format, label: item?.label || event.item.label },
+          // A later alert for the same item may have changed the reason while this one was held.
+          reason: item?.attentionReason ?? event.reason,
+        };
+      }
+    }
+  }
+
+  /**
+   * Fires timers due before `upTo` (or at it, when `inclusive`), in time
+   * order. During replay a timer fires once the clock moves past it; at the
+   * end of input it fires up to and including `until` (SPEC D9).
+   */
+  private fireTimers(upTo: number, inclusive: boolean): void {
+    for (;;) {
+      const rank = (t: Timer) => RELEASE_ORDER[t.kind === 'digest' ? 'digest' : t.rule.email];
+      this.timers.sort((a, b) => a.at - b.at || rank(a) - rank(b) || a.seq - b.seq);
+      const next = this.timers[0];
+      if (!next || next.at > upTo || (!inclusive && next.at === upTo)) return;
+      this.timers.shift();
+      if (next.kind === 'digest') this.sendDigest(this.orders.get(next.orderId)!, next.at);
+      else this.deliver(this.orders.get(next.event.orderId)!, next.event, next.rule, next.at);
+    }
+  }
+
+  private order(event: OrderEvent): OrderState {
+    let order = this.orders.get(event.orderId);
+    if (!order) {
+      order = newOrder(event.orderId, event.customerId);
+      this.orders.set(event.orderId, order);
+    }
+    return order;
+  }
+
+  private notifiedFor(order: OrderState): Notified {
+    let n = this.notified.get(order.orderId);
+    if (!n) {
+      n = { sentKeys: new Set(), namedInReady: new Set(), attentionSent: new Set(), digestNews: [], digestScheduled: false };
+      this.notified.set(order.orderId, n);
+    }
+    return n;
+  }
+
+  private log(
+    order: { orderId: string; customerId: string },
+    d: Omit<Decision, 'at' | 'orderId' | 'customerId'>,
+    at: number = this.clock,
+  ): void {
+    const fallback = customerTimeZone(order.customerId).fallback;
+    this.decisions.push({
+      at: iso(at),
+      orderId: order.orderId,
+      customerId: order.customerId,
+      ...d,
+      ...(fallback ? { timeZoneFallback: true as const } : {}),
+    });
+  }
+}
+
+/** Overnight in the customer's zone (SPEC D3): [startHour, endHour). */
+export function isOvernight(instant: number, timeZone: string): boolean {
+  const { hour } = wallTime(instant, timeZone);
+  return hour >= OVERNIGHT.startHour || hour < OVERNIGHT.endHour;
+}
+
+/** One key per update: order-level emails once per order, item emails once per item. */
+export function dedupeKey(email: ImmediateEmail, event: OrderEvent): string {
+  return 'item' in event ? `${email}:${event.orderId}:${event.item.itemId}` : `${email}:${event.orderId}`;
+}
+
+function iso(ms: number): string {
+  return new Date(ms).toISOString();
+}
+
+function toMs(t: string | number): number {
+  const ms = typeof t === 'number' ? t : Date.parse(t);
+  if (Number.isNaN(ms)) throw new Error(`not a time: ${t}`);
+  return ms;
+}
+// What the engine decides to send: plain data, captured at send time.
+// Rendering to HTML is separate (src/render).
+
+import type { ImmediateEmail } from './rules.ts';
+
+export interface ItemRef {
+  itemId: string;
+  format: string;
+  /** Empty when the family didn't label it. */
+  label: string;
+}
+
+interface MessageBase {
+  orderId: string;
+  customerId: string;
+}
+
+export type ImmediateMessage = MessageBase &
+  (
+    | { email: 'received' }
+    | { email: 'shipped' }
+    /**
+     * `partial`: some items still needed attention at ready, so not everything
+     * is in the library. `unrecovered` names them, and is left empty when the
+     * needsAttention flag is off (SPEC D11, D13); `partial` is not.
+     */
+    | { email: 'ready'; partial: boolean; unrecovered: ItemRef[] }
+    | { email: 'attention'; item: ItemRef; reason: string }
+  );
+
+export interface DigestMessage extends MessageBase {
+  email: 'digest';
+  /** The facility (Chicago) date the digest covers, YYYY-MM-DD. */
+  date: string;
+  progress: { done: number; total: number };
+  /** Set when items were counted in this window: items per format. */
+  counted?: Record<string, number>;
+  /** Items digitized in this window, in arrival order. */
+  digitized: ItemRef[];
+  /** Items the family was alerted about that are now done (SPEC D7). */
+  goodNews: ItemRef[];
+  /** Items still needing attention that the family has heard about. No reasons repeated. */
+  lookingAfter: number;
+  tracker: { label: string; status: 'done' | 'in_progress' | 'upcoming' }[];
+}
+
+export type Message = ImmediateMessage | DigestMessage;
+export type EmailKind = Message['email'];
+
+// Keeps the message kinds and the rules' email names in step.
+type _Check = ImmediateMessage['email'] extends ImmediateEmail
+  ? ImmediateEmail extends ImmediateMessage['email'] ? true : never
+  : never;
+export const _messagesMatchRules: _Check = true;
+// Replays events.json and writes every email as HTML, plus the sent log.
+//
+//   npm run emails -- [--events events.json] [--out out] [--until 2026-12-06T12:00:00Z]
+
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
+import { run, type Decision } from './engine.ts';
+import { loadEvents } from './events.ts';
+import { html, raw } from './render/layout.ts';
+import { renderEmail } from './render/index.ts';
+import { customerTimeZone } from './time.ts';
+
+export interface LogEntry extends Omit<Decision, 'message'> {
+  subject?: string;
+  /** The rendered email, relative to the output folder. */
+  file?: string;
+}
+
+export function main(argv: string[]): { log: LogEntry[]; outDir: string } {
+  const { values } = parseArgs({
+    args: argv,
+    options: {
+      events: { type: 'string', default: 'events.json' },
+      out: { type: 'string', default: 'out' },
+      until: { type: 'string' },
+    },
+  });
+  const outDir = values.out;
+  const result = run(loadEvents(values.events), values.until ? { until: values.until } : {});
+
+  rmSync(join(outDir, 'emails'), { recursive: true, force: true });
+  mkdirSync(join(outDir, 'emails'), { recursive: true });
+
+  const log: LogEntry[] = result.decisions.map(({ message, ...d }) => {
+    if (d.outcome !== 'sent' || !message) return d;
+    const email = renderEmail(message);
+    const file = `emails/${d.at.slice(0, 19).replaceAll(':', '')}Z_${d.key!.replaceAll(':', '_')}.html`;
+    writeFileSync(join(outDir, file), email.html);
+    return { ...d, subject: email.subject, file };
+  });
+
+  writeFileSync(join(outDir, 'sent-log.json'), JSON.stringify(log, null, 2) + '\n');
+  writeFileSync(join(outDir, 'index.html'), indexPage(log));
+  return { log, outDir };
+}
+
+/** A page listing every email sent, for review. */
+function indexPage(log: LogEntry[]): string {
+  const sent = log.filter((d) => d.file);
+  const rows = sent.map((d) => {
+    const { timeZone } = customerTimeZone(d.customerId);
+    const local = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      month: 'short',
+      day: 'numeric',
+      hour: 'numeric',
+      minute: '2-digit',
+      timeZoneName: 'short',
+    }).format(new Date(d.at));
+    return raw(
+      html`<tr><td>${d.at.slice(0, 16).replace('T', ' ')}Z</td><td>${local}</td><td>${d.orderId}</td><td>${d.email}</td><td><a href="${d.file}">${d.subject}</a></td></tr>`,
+    );
+  });
+  const dropped = log.filter((d) => d.outcome !== 'sent').length;
+  return html`<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Order updates: ${sent.length} emails</title>
+<style>body{font:14px/1.5 system-ui,sans-serif;margin:24px;color:#2b2622}table{border-collapse:collapse}td,th{padding:4px 12px;border-bottom:1px solid #e6e0d8;text-align:left;vertical-align:top}</style>
+</head>
+<body>
+<h1>${sent.length} emails sent</h1>
+<p>${dropped} other decisions (held or dropped, with reasons) are in <a href="sent-log.json">sent-log.json</a>.</p>
+<table><tr><th>Sent (UTC)</th><th>Customer local</th><th>Order</th><th>Kind</th><th>Subject</th></tr>${rows}</table>
+</body>
+</html>
+`;
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const { log, outDir } = main(process.argv.slice(2));
+  const sent = log.filter((d) => d.file).length;
+  console.log(`${sent} emails written to ${join(outDir, 'emails')}; ${log.length} decisions in ${join(outDir, 'sent-log.json')}`);
+  console.log(`Open ${join(outDir, 'index.html')} to browse them.`);
+}
+import type { ImmediateMessage } from '../messages.ts';
+import { ATTENTION_REASON_FALLBACK, ATTENTION_REASONS, HELP_ASK } from '../rules.ts';
+import { emailPage, h1, html, p, raw, type RenderedEmail } from './layout.ts';
+import { itemName, noun, orderName } from './words.ts';
+
+export function renderImmediate(m: ImmediateMessage): RenderedEmail {
+  const order = orderName(m.orderId);
+  switch (m.email) {
+    case 'received':
+      return emailPage(
+        `We've got your box (${order})`,
+        h1("We've got your box") +
+          p(html`It arrived safely at our studio. Next, we'll count everything inside, and you'll get a short update each evening while we work.`),
+      );
+
+    case 'shipped':
+      return emailPage(
+        `Your originals are on their way back (${order})`,
+        h1('Your originals are on their way back') +
+          p(html`We've packed up everything you sent us and it's headed home to you.`),
+      );
+
+    case 'ready': {
+      const lost = m.unrecovered.length
+        ? html`<div style="margin:8px 0 16px;padding:16px;border-left:3px solid #b8860b;background:#fbf7ef;">
+<p style="margin:0 0 8px;">We weren't able to recover ${m.unrecovered.length === 1 ? 'one item' : `${m.unrecovered.length} items`}:</p>
+<ul style="margin:0 0 8px;padding-left:20px;">${m.unrecovered.map((i) => raw(html`<li>${itemName(i)}</li>`))}</ul>
+<p style="margin:0;">We know ${m.unrecovered.length === 1 ? 'it' : 'they'} may matter a great deal. ${HELP_ASK}</p>
+</div>`
+        : '';
+      return emailPage(
+        `Your memories are ready (${order})`,
+        h1('Your memories are ready') +
+          p(
+            m.partial
+              ? html`Everything we could digitize is now in your library, ready to watch, download and share.`
+              : html`Everything from your order is now in your library, ready to watch, download and share.`,
+          ) +
+          lost,
+      );
+    }
+
+    case 'attention': {
+      const name = m.item.label
+        ? html`your ${noun(m.item.format)} labeled <strong>“${m.item.label}”</strong>`
+        : html`one of your ${noun(m.item.format, true)}`;
+      const reason = ATTENTION_REASONS[m.reason] ?? ATTENTION_REASON_FALLBACK;
+      return emailPage(
+        `An update about ${m.item.label ? `“${m.item.label}”` : 'one of your items'} (${order})`,
+        h1('We wanted you to hear this from us') +
+          p(html`We've run into a problem with ${raw(name)}.`) +
+          p(html`${reason}`) +
+          p(html`We know this might be the only copy. ${HELP_ASK}`) +
+          p(html`Everything else in your order is carrying on as normal.`),
+      );
+    }
+  }
+}
+import type { Message } from '../messages.ts';
+import { renderDigest } from './digest.ts';
+import { renderImmediate } from './immediate.ts';
+import type { RenderedEmail } from './layout.ts';
+
+export type { RenderedEmail } from './layout.ts';
+
+export function renderEmail(m: Message): RenderedEmail {
+  return m.email === 'digest' ? renderDigest(m) : renderImmediate(m);
+}
+import type { DigestMessage, ItemRef } from '../messages.ts';
+import { emailPage, h1, html, p, raw, type RenderedEmail } from './layout.ts';
+import { countNoun, joinList, noun, orderName } from './words.ts';
+
+export function renderDigest(m: DigestMessage): RenderedEmail {
+  const { done, total } = m.progress;
+  const order = orderName(m.orderId);
+  // Every item digitized is not the same as ready: say what's true, and what's next.
+  const allDigitized = total > 0 && done >= total;
+  const headline = allDigitized ? `All ${total} ${total === 1 ? 'item' : 'items'} digitized` : `${done} of ${total} done`;
+
+  const subject = m.goodNews.length
+    ? `Good news: ${joinList(m.goodNews.map(quoted))} ${m.goodNews.length === 1 ? 'is' : 'are'} done (${order})`
+    : m.digitized.length
+      ? `Today's progress: ${headline} (${order})`
+      : `We've counted your ${total} ${total === 1 ? 'item' : 'items'} (${order})`;
+
+  const body = [
+    html`<p style="margin:0 0 4px;font-family:Helvetica,Arial,sans-serif;font-size:13px;color:#7a7067;">${longDate(m.date)} · ${order}</p>`,
+    h1(m.digitized.length ? headline : `We've counted your ${total} ${total === 1 ? 'item' : 'items'}`),
+    progressBar(done, total),
+    allDigitized && m.digitized.length
+      ? p(html`Every item has been digitized. We'll email you as soon as your memories are ready in your library.`)
+      : '',
+    m.goodNews.map((i) =>
+      html`<div style="margin:0 0 16px;padding:12px 16px;border-left:3px solid #4a7c59;background:#f1f7f2;"><strong>Good news:</strong> ${goodNewsLine(i)}</div>`,
+    ).join(''),
+    m.digitized.length ? digitizedSection(m.digitized) : '',
+    m.counted ? countedSection(m.counted, total) : '',
+    m.lookingAfter
+      ? p(
+          html`We're still looking after ${m.lookingAfter === 1 ? 'the item' : `the ${m.lookingAfter} items`} we wrote to you about. We'll be in touch as soon as we know more.`,
+        )
+      : '',
+    trackerSection(m.tracker),
+  ].join('\n');
+
+  return emailPage(subject, body);
+}
+
+function digitizedSection(items: ItemRef[]): string {
+  const labeled = items.filter((i) => i.label);
+  const unlabeled = items.filter((i) => !i.label);
+  const lines = labeled.map((i) => i.label);
+  if (unlabeled.length) {
+    const summary = unlabeledSummary(unlabeled);
+    lines.push(labeled.length ? `Plus ${summary}` : summary);
+  }
+  return (
+    p(html`Today we finished ${items.length === 1 ? 'one item' : `${items.length} items`}:`) +
+    html`<ul style="margin:0 0 16px;padding-left:20px;">${lines.map((l) => raw(html`<li>${l}</li>`))}</ul>`
+  );
+}
+
+/** "8 VHS tapes and 1 MiniDV tape", formats in order of first appearance (SPEC D8). */
+export function unlabeledSummary(items: ItemRef[]): string {
+  const counts = new Map<string, number>();
+  for (const i of items) counts.set(i.format, (counts.get(i.format) ?? 0) + 1);
+  return joinList([...counts].map(([format, n]) => countNoun(n, format)));
+}
+
+function countedSection(counted: Record<string, number>, total: number): string {
+  const parts = Object.entries(counted)
+    .filter(([, n]) => n > 0)
+    .map(([format, n]) => countNoun(n, format));
+  return p(
+    html`We've unpacked your box and counted everything: ${joinList(parts)}. That's ${total} ${total === 1 ? 'item' : 'items'} in all. You'll get a short update each evening while we work.`,
+  );
+}
+
+function goodNewsLine(i: ItemRef): string {
+  return i.label
+    ? html`“${i.label}” is done and safely digitized.`
+    : html`the ${noun(i.format)} we wrote to you about is done and safely digitized.`;
+}
+
+function quoted(i: ItemRef): string {
+  return i.label ? `“${i.label}”` : `your ${noun(i.format)}`;
+}
+
+function progressBar(done: number, total: number): string {
+  const pct = total > 0 ? Math.round((done / total) * 100) : 0;
+  const cell = (width: number, color: string) =>
+    width > 0 ? `<td width="${width}%" style="background:${color};height:8px;font-size:0;line-height:0;">&nbsp;</td>` : '';
+  return `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 20px;border-radius:4px;overflow:hidden;"><tr>${cell(pct, '#4a7c59')}${cell(100 - pct, '#e6e0d8')}</tr></table>`;
+}
+
+const MARKS = {
+  done: { mark: '✓', color: '#4a7c59', note: '' },
+  in_progress: { mark: '●', color: '#b8860b', note: ' (in progress)' },
+  upcoming: { mark: '○', color: '#b5aca2', note: '' },
+} as const;
+
+function trackerSection(steps: DigestMessage['tracker']): string {
+  const rows = steps.map((s) => {
+    const { mark, color, note } = MARKS[s.status];
+    return raw(
+      html`<tr><td style="width:24px;color:${color};font-size:15px;">${mark}</td><td style="color:${s.status === 'upcoming' ? '#9a9087' : '#2b2622'};">${s.label}${note}</td></tr>`,
+    );
+  });
+  return html`<table role="presentation" cellpadding="0" cellspacing="0" data-tracker style="margin:8px 0 0;font-family:Helvetica,Arial,sans-serif;font-size:14px;line-height:1.9;">${rows}</table>`;
+}
+
+function longDate(date: string): string {
+  return new Intl.DateTimeFormat('en-US', { timeZone: 'UTC', weekday: 'long', month: 'long', day: 'numeric' }).format(
+    new Date(`${date}T12:00:00Z`),
+  );
+}
