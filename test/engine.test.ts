@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { isOvernight, run, type Decision, type RunOptions } from '../src/engine.ts';
+import { isOvernight, type Decision, type RunOptions } from '../src/engine.ts';
 import type { OrderEvent } from '../src/events.ts';
-import { ev, realEvents } from './helpers.ts';
+import { ev, realEvents, run } from './helpers.ts';
 
 const brief = (d: Decision, withEvent = true) =>
   [d.at, d.outcome, d.reason, d.orderId, d.email, withEvent && d.eventId].filter(Boolean).join(' ');

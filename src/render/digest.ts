@@ -1,6 +1,6 @@
 import type { DigestMessage, ItemRef } from '../messages.ts';
 import { emailPage, h1, html, p, raw, type RenderedEmail } from './layout.ts';
-import { countNoun, joinList, noun, orderName } from './words.ts';
+import { countNoun, joinList, noun, orderName, quoted } from './words.ts';
 
 export function renderDigest(m: DigestMessage): RenderedEmail {
   const { done, total } = m.progress;
@@ -20,7 +20,11 @@ export function renderDigest(m: DigestMessage): RenderedEmail {
     h1(m.digitized.length ? headline : `We've counted your ${total} ${total === 1 ? 'item' : 'items'}`),
     progressBar(done, total),
     allDigitized && m.digitized.length
-      ? p(html`Every item has been digitized. We'll email you as soon as your memories are ready in your library.`)
+      ? p(
+          m.readyEmail
+            ? html`Every item has been digitized. We'll email you as soon as your memories are ready in your library.`
+            : html`Every item has been digitized. Next, we'll get your memories ready in your library.`,
+        )
       : '',
     m.goodNews.map((i) =>
       html`<div style="margin:0 0 16px;padding:12px 16px;border-left:3px solid #4a7c59;background:#f1f7f2;"><strong>Good news:</strong> ${goodNewsLine(i)}</div>`,
@@ -72,10 +76,6 @@ function goodNewsLine(i: ItemRef): string {
   return i.label
     ? html`“${i.label}” is done and safely digitized.`
     : html`the ${noun(i.format)} we wrote to you about is done and safely digitized.`;
-}
-
-function quoted(i: ItemRef): string {
-  return i.label ? `“${i.label}”` : `your ${noun(i.format)}`;
 }
 
 function progressBar(done: number, total: number): string {

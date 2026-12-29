@@ -27,3 +27,8 @@ export function itemName(item: ItemRef): string {
 export function orderName(orderId: string): string {
   return `order #${orderId.replace(/^ord_/, '')}`;
 }
+
+/** An item in a subject line: “Wedding”, or "your VHS tape" when it has no label. */
+export function quoted(i: ItemRef): string {
+  return i.label ? `“${i.label}”` : `your ${noun(i.format)}`;
+}

@@ -13,16 +13,18 @@ Other family members are out of scope for now. When multiplayer lands, the owner
 Email only. Every update is one of three kinds:
 
 - **Right away:** box received, an item needs attention, memories are ready, originals shipped back.
-- **Daily digest:** items counted and digitizing progress ("37 of 142 done"), plus a simple tracker of which steps are complete. One digest per order per day, at 6pm Central when the facility's day wraps up, and only if something happened that day. Items needing attention stay in the digest as a short note until they're resolved. The alert isn't repeated. When one they've heard about resolves, the next digest says so. If an order is ready with items we couldn't recover, the ready email names them.
+- **Daily digest:** items counted and digitizing progress ("37 of 142 done"), plus a simple tracker of which steps are complete. One digest per order per day, at 6pm Central when the facility's day wraps up, and only if something happened that day. Items needing attention stay in the digest as a short note until they're resolved. The alert isn't repeated. When one they've heard about resolves, the next digest says so. If an order is ready with items we couldn't recover, the ready email names them. If neither the digest nor the ready email will carry the good news, it gets its own email.
 - **Never:** duplicates, and anything that's no longer true (no "we got your box" after "your memories are ready"). Quality checks stay internal. They always land right before "ready" and don't give the family anything to act on.
 
 "Received" comes before everything. After that, the box (counted, shipped back) and the memories (digitizing, ready) move on their own, since originals could ship before the library is ready. If an update skips a step (counted before we've seen "received"), we don't send the missing step on its own. The later update implies it, and the digest tracker shows it as done.
 
 Bad news overnight waits until 8am the customer's time. That gives a problem a chance to resolve (a repaired tape) before we worry anyone, and they still hear about it the same morning, not days later.
 
+**Per customer:** a customer can choose which emails they get, such as only "memories are ready". Needs-attention emails always go out, whatever they chose, and so does the news that the item is fixed. For now, engineering makes the change.
+
 **Not now:**
 
-- Customer settings: digest time, which updates they get, who in the family gets them
+- Customer settings: digest time, who in the family gets updates, and a way for customers to change settings themselves
 - A preview of finished items in the digest
 - A link to the full order timeline
 - Push and in-app notifications

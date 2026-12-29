@@ -3,7 +3,7 @@
 Decides what a customer hears about their order and when. It replays `events.json` in arrival order, applies the rules, and writes every email it would send as an HTML file. No real email is sent.
 
 - **[BRIEF.md](BRIEF.md)**: the product decisions.
-- **[SPEC.md](SPEC.md)**: the rules table, the order state model, the decisions made on top of the brief (D1–D13), and the expected result on `events.json`.
+- **[SPEC.md](SPEC.md)**: the rules table, the order state model, the decisions made on top of the brief (D1–D15), and the expected result on `events.json`.
 - **[src/rules.ts](src/rules.ts)**: the rules themselves, in one file.
 
 ## What I built, what I cut, and why
@@ -14,10 +14,10 @@ Things I cut due to time or because they were clearly out of scope, roughly in t
 
 **Slice 3 review:** Slice 3 didn't get a full review pass before I hit the time limit. Tests pass, and I spot-checked a few of the emails from the output of the `npm run emails` script, but it still needs a code review.
 - **"Your box arrived" should be first contact** ord_1042's "received" event arrives after digitization progress starts, so it's correctly dropped as stale. However, that means the family's first contact is a 6pm digest. The first message should open with "your box made it safely."
-- **Support controls:** Support needs to see what a customer was sent and stop their emails. First, check whether their existing tool can do that, by reading our sent log and writing a per-customer setting. If it can't, build the smallest version: a read-only list of sent updates and an on/off toggle per customer. Required before general availability.
+- **Support controls:** Support needs to see what a customer was sent and stop their emails. The per-customer setting now exists in the rules file, but only engineering can edit it, and it can't stop needs-attention emails. First, check whether support's existing tool can do this, by reading our sent log and writing that setting. If it can't, build the smallest version: a read-only list of sent updates and an on/off toggle per customer. Required before general availability.
 - **Item previews** in the digest, especially for named items that might be more important to the customer.
 - **Order timeline detail:** A link to the full order timeline and progress updates.
-- **Customer controls:** The customer should be able to configure what time they get the digest, how often, which updates they get, and possibly who in the family gets them.
+- **Customer controls:** Which updates a customer gets is now a setting in the rules file (see [Per-customer emails](#per-customer-emails)). Customers should be able to change it themselves, along with what time they get the digest, how often, and possibly who in the family gets them.
 - **App notifications:** Both push and in-app notifications, configurable by the customer.
 
 ## The rules, and what I almost picked
@@ -94,17 +94,20 @@ Options:
 
 ## What it sends on events.json
 
-There are 17 emails in all: 8 to be sent right away and 9 daily digests.
+There are 9 emails in all: 7 sent right away and 2 daily digests. cus_77 (ord_1042 and ord_1043) chose to hear only when their memories are ready, so they get ready emails plus needs-attention emails and the news that an item is fixed, which always go out. cus_88 (ord_2001) gets everything.
 
 | Order    | Sent right away                                                             | Daily digests (6pm Central)                                                      |
 | -------- | --------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
 | ord_2001 | Received · Ready · Shipped back                                             | Nov 30 (counted) · Dec 1 (9 of 10)                                               |
-| ord_1042 | "Wedding" needs attention (held overnight, sent 8am) · Ready · Shipped back | Dec 1 (counted) · Dec 2 (5 of 6) · Dec 3 (all 6 digitized, "Good news: Wedding") |
-| ord_1043 | Received · Moldy tape needs attention (held overnight, sent 8am)            | Dec 3 (counted) · Dec 4 (40 of 142) · Dec 5 (78 of 142) · Dec 6 (96 of 142)      |
+| ord_1042 | "Wedding" needs attention (held overnight, sent 8am) · "Wedding" is done · Ready| None (customer's choice)                                                         |
+| ord_1043 | Moldy tape needs attention (held overnight, sent 8am)                       | None (customer's choice)                                                         |
+
+Without cus_77's setting, there would be 17: 8 sent right away and 9 digests.
 
 What's never sent, and why:
 
 - **ord_1042's late "box received"** is dropped as stale. Counting had already happened before it arrived.
+- **9 emails cus_77 turned off** (received, shipped back and digests) are dropped as `customer_off`.
 - **Quality checks** are internal and never sent.
 - **8 duplicate events** are dropped.
 - **ord_2001's Dec 2 digest** is dropped. Its only news, the last tape being digitized, was out of date once ready arrived.
@@ -116,6 +119,7 @@ Everything a product decision can affect is in [src/rules.ts](src/rules.ts):
 - the steps of each track
 - whether each event is sent right away, in the digest, or never
 - the feature flags
+- which emails each customer gets
 - which emails carry bad news (held overnight)
 - the overnight window
 - the digest time
@@ -124,6 +128,20 @@ Everything a product decision can affect is in [src/rules.ts](src/rules.ts):
 - the fallback names for unlabeled items ("3 VHS tapes")
 
 The engine reads those fields and never checks for event names. Turning off one of the three feature flags (`immediate`, `needsAttention`, `digest`) drops only that kind of email, and logs each one as `flag_off`.
+
+### Per-customer emails
+
+`CUSTOMER_EMAILS` in [src/rules.ts](src/rules.ts) lists the emails a customer chose to get:
+
+```ts
+cus_77: ['ready'],
+```
+
+- The choices are `received`, `ready`, `shipped` and `digest`. A customer who isn't listed gets everything.
+- Needs-attention emails always go out, whatever the customer chose, because we need the family to reply or call. TypeScript doesn't accept `attention` in the list, and an empty list still sends them.
+- If we sent bad news about an item and it's later digitized, the family always hears that too. Usually the digest says so. If neither the digest nor the ready email will tell them, or the order was already ready, it's a separate `resolved` email. Customers who turned off the digest get it as soon as the item is done.
+- Emails a customer turned off are logged as `customer_off`.
+- This is separate from the feature flags. An email needs both to allow it.
 
 ## Assumptions
 

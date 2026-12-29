@@ -17,7 +17,8 @@ interface MessageBase {
 
 export type ImmediateMessage = MessageBase &
   (
-    | { email: 'received' }
+    /** `eveningUpdates`: whether they'll get the daily digest, so we only promise it if so. */
+    | { email: 'received'; eveningUpdates: boolean }
     | { email: 'shipped' }
     /**
      * `partial`: some items still needed attention at ready, so not everything
@@ -26,6 +27,8 @@ export type ImmediateMessage = MessageBase &
      */
     | { email: 'ready'; partial: boolean; unrecovered: ItemRef[] }
     | { email: 'attention'; item: ItemRef; reason: string }
+    /** `afterReady`: the ready email had said we couldn't recover it (SPEC D15). */
+    | { email: 'resolved'; item: ItemRef; afterReady: boolean }
   );
 
 export interface DigestMessage extends MessageBase {
@@ -41,6 +44,8 @@ export interface DigestMessage extends MessageBase {
   goodNews: ItemRef[];
   /** Items still needing attention that the family has heard about. No reasons repeated. */
   lookingAfter: number;
+  /** Whether they'll get the ready email, so we only promise it if so. */
+  readyEmail: boolean;
   tracker: { label: string; status: 'done' | 'in_progress' | 'upcoming' }[];
 }
 

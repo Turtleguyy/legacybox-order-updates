@@ -4,12 +4,16 @@
 import type { OrderEvent } from './events.ts';
 import type { DigestMessage, EmailKind, ImmediateMessage, ItemRef, Message } from './messages.ts';
 import {
+  ALWAYS_SENT,
   CARRIES_BAD_NEWS,
+  CUSTOMER_EMAILS,
   DIGEST,
   EVENT_RULES,
   FLAGS,
   OVERNIGHT,
   RELEASE_ORDER,
+  RESOLVED_EMAIL,
+  type CustomerEmails,
   type EventRule,
   type Flags,
   type ImmediateEmail,
@@ -23,9 +27,10 @@ export type DropReason =
   | 'stale' // behind where the order already is (SPEC D2); for a digest, all its news went stale (D6)
   | 'internal' // never shown to families (quality checked)
   | 'flag_off' // its feature flag is off (SPEC D11)
+  | 'customer_off' // the customer chose not to get this email (SPEC D14)
   | 'already_sent' // that update already went out
   | 'resolved' // held alert: the item was digitized before 8am (SPEC D4)
-  | 'covered_by_ready'; // held alert: the ready email already named the item (SPEC D4)
+  | 'covered_by_ready'; // held alert: the ready email already named the item (SPEC D4); good news: a held ready email will cover it (D15)
 
 /** One line of the sent log (SPEC D12). */
 export interface Decision {
@@ -52,6 +57,8 @@ export interface Decision {
 
 export interface RunOptions {
   flags?: Partial<Flags>;
+  /** Which emails each customer chose. Defaults to CUSTOMER_EMAILS in rules.ts. */
+  customerEmails?: CustomerEmails;
   /**
    * Fire timers due up to this time after the last event (SPEC D9). Defaults
    * to the first 6pm Central cutoff at or after the last arrival.
@@ -92,6 +99,7 @@ export function run(events: OrderEvent[], options: RunOptions = {}): RunResult {
 
 class Engine {
   private readonly flags: Flags;
+  private readonly customerEmails: CustomerEmails;
   private readonly until: number | undefined;
   private clock = -Infinity;
   private seq = 0;
@@ -103,6 +111,7 @@ class Engine {
 
   constructor(options: RunOptions) {
     this.flags = { ...FLAGS, ...options.flags };
+    this.customerEmails = options.customerEmails ?? CUSTOMER_EMAILS;
     this.until = options.until === undefined ? undefined : toMs(options.until);
   }
 
@@ -137,7 +146,9 @@ class Engine {
     this.fireTimers(this.clock, false);
 
     const stale = isStale(order, event);
+    const wasStuck = 'item' in event && order.items.get(event.item.itemId)?.status === 'needs_attention';
     applyEvent(order, event);
+    if (wasStuck) this.sendResolved(order, event, stale);
 
     const rule: EventRule = EVENT_RULES[event.type];
     switch (rule.send) {
@@ -159,7 +170,8 @@ class Engine {
       case 'immediate': {
         const base = { eventId: event.eventId, email: rule.email };
         if (stale) return this.log(order, { ...base, outcome: 'dropped', reason: 'stale' });
-        if (!this.flags[rule.flag]) return this.log(order, { ...base, outcome: 'dropped', reason: 'flag_off' });
+        const off = this.turnedOff(order, rule.email, rule.flag);
+        if (off) return this.log(order, { ...base, outcome: 'dropped', reason: off });
         const { timeZone } = customerTimeZone(order.customerId);
         if (CARRIES_BAD_NEWS[rule.email](this.compose(order, event, rule.email)) && isOvernight(this.clock, timeZone)) {
           const releaseAt = nextLocalTime(this.clock, timeZone, OVERNIGHT.endHour);
@@ -179,7 +191,8 @@ class Engine {
     const base = { eventId: event.eventId, email, key };
     const drop = (reason: DropReason) => this.log(order, { ...base, outcome: 'dropped', reason }, at);
 
-    if (!this.flags[rule.flag]) return drop('flag_off');
+    const off = this.turnedOff(order, email, rule.flag);
+    if (off) return drop(off);
     if ('item' in event) {
       if (order.items.get(event.item.itemId)?.status === 'digitized') return drop('resolved');
       if (n.namedInReady.has(event.item.itemId)) return drop('covered_by_ready');
@@ -193,6 +206,64 @@ class Engine {
     this.log(order, { ...base, outcome: 'sent', message }, at);
   }
 
+  /**
+   * Good news about an item the family has had bad news about, when no digest
+   * will carry it: they turned the digest off, or the order is already ready
+   * (SPEC D15). Good news isn't held overnight.
+   */
+  private sendResolved(order: OrderState, event: OrderEvent, stale: boolean): void {
+    if (event.type !== 'item_digitized' || !this.heardBadNews(order, event.item.itemId)) return;
+    if (!stale && this.chose(order, 'digest')) return; // left to the digest; sendDigest checks it got through
+
+    const { email, flag } = RESOLVED_EMAIL;
+    const base = { eventId: event.eventId, email, key: dedupeKey(email, event) };
+    const off = this.turnedOff(order, email, flag);
+    if (off) return this.log(order, { ...base, outcome: 'dropped', reason: off });
+    const readyHeld = this.timers.some(
+      (t) => t.kind === 'release' && t.rule.email === 'ready' && t.event.orderId === order.orderId,
+    );
+    if (readyHeld) return this.log(order, { ...base, outcome: 'dropped', reason: 'covered_by_ready' });
+    this.notifiedFor(order).sentKeys.add(base.key);
+    this.log(order, { ...base, outcome: 'sent', message: this.compose(order, event, email) });
+  }
+
+  /**
+   * Good news that was left to a digest but isn't in it, because the digest
+   * was dropped or the news went stale. The ready email covers it, unless
+   * that's off for this customer too (SPEC D15).
+   */
+  private sendMissedGoodNews(order: OrderState, missed: OrderEvent[], at: number): void {
+    if (!this.turnedOff(order, 'ready', EVENT_RULES.order_ready.flag)) return;
+    const { email, flag } = RESOLVED_EMAIL;
+    if (this.turnedOff(order, email, flag)) return;
+    const { sentKeys } = this.notifiedFor(order);
+    for (const event of missed) {
+      if (event.type !== 'item_digitized' || !this.heardBadNews(order, event.item.itemId)) continue;
+      const key = dedupeKey(email, event);
+      if (sentKeys.has(key)) continue; // they turned the digest off, and heard on arrival
+      sentKeys.add(key);
+      this.log(order, { eventId: event.eventId, email, key, outcome: 'sent', message: this.compose(order, event, email) }, at);
+    }
+  }
+
+  /** Whether an alert or the ready email told the family this item was in trouble. */
+  private heardBadNews(order: OrderState, itemId: string): boolean {
+    const n = this.notifiedFor(order);
+    return n.attentionSent.has(itemId) || n.namedInReady.has(itemId);
+  }
+
+  /** Why this email is off for this customer, if it is: our flag first, then their choice (SPEC D11, D14). */
+  private turnedOff(order: OrderState, email: EmailKind, flag: keyof Flags): DropReason | undefined {
+    if (!this.flags[flag]) return 'flag_off';
+    return this.chose(order, email) ? undefined : 'customer_off';
+  }
+
+  /** Whether the customer's own choices allow this email (SPEC D14). */
+  private chose(order: OrderState, email: EmailKind): boolean {
+    const chosen: readonly EmailKind[] | undefined = this.customerEmails[order.customerId];
+    return !chosen || chosen.includes(email) || (ALWAYS_SENT as readonly EmailKind[]).includes(email);
+  }
+
   /** The 6pm cutoff for one order (SPEC D5, D6, D7). */
   private sendDigest(order: OrderState, at: number): void {
     const n = this.notifiedFor(order);
@@ -203,12 +274,16 @@ class Engine {
     const date = localDate(at, DIGEST.timeZone);
     const key = `digest:${order.orderId}:${date}`;
     const base = { email: 'digest' as const, key };
-    const drop = (reason: DropReason) => this.log(order, { ...base, outcome: 'dropped', reason }, at);
+    const drop = (reason: DropReason) => {
+      this.log(order, { ...base, outcome: 'dropped', reason }, at);
+      this.sendMissedGoodNews(order, news, at);
+    };
 
     // News fresh on arrival can go stale by 6pm: digitizing after ready.
     const fresh = news.filter((e) => !isBehindTrack(order, e.type));
     if (fresh.length === 0) return drop('stale');
-    if (!this.flags.digest) return drop('flag_off');
+    const off = this.turnedOff(order, 'digest', 'digest');
+    if (off) return drop(off);
     if (n.sentKeys.has(key)) return drop('already_sent');
 
     const ref = (itemId: string): ItemRef => {
@@ -230,10 +305,12 @@ class Engine {
       lookingAfter: this.flags.needsAttention
         ? [...order.items.values()].filter((i) => i.status === 'needs_attention' && n.attentionSent.has(i.itemId)).length
         : 0,
+      readyEmail: !this.turnedOff(order, 'ready', EVENT_RULES.order_ready.flag),
       tracker: tracker(order),
     };
     n.sentKeys.add(key);
     this.log(order, { ...base, outcome: 'sent', message }, at);
+    this.sendMissedGoodNews(order, news.filter((e) => !fresh.includes(e)), at);
   }
 
   /** Builds the message from the order as it is at send time. */
@@ -241,6 +318,7 @@ class Engine {
     const ids = { orderId: order.orderId, customerId: order.customerId };
     switch (email) {
       case 'received':
+        return { ...ids, email, eveningUpdates: !this.turnedOff(order, 'digest', 'digest') };
       case 'shipped':
         return { ...ids, email };
       case 'ready': {
@@ -248,6 +326,7 @@ class Engine {
           .filter((i) => i.status === 'needs_attention')
           .map(({ itemId, format, label }) => ({ itemId, format, label }));
         // SPEC D13, D11: naming them is attention content; the partial lead line is not.
+        // A customer's choices never hide it (SPEC D14).
         return { ...ids, email, partial: stuck.length > 0, unrecovered: this.flags.needsAttention ? stuck : [] };
       }
       case 'attention': {
@@ -260,6 +339,12 @@ class Engine {
           // A later alert for the same item may have changed the reason while this one was held.
           reason: item?.attentionReason ?? event.reason,
         };
+      }
+      case 'resolved': {
+        if (event.type !== 'item_digitized') throw new Error(`resolved email from ${event.type}`);
+        const { itemId, format, label } = order.items.get(event.item.itemId)!;
+        const afterReady = this.notifiedFor(order).namedInReady.has(itemId);
+        return { ...ids, email, item: { itemId, format, label }, afterReady };
       }
     }
   }

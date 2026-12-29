@@ -2,7 +2,7 @@
 // about it, and when. Everything a product decision can change lives here.
 // See SPEC.md for the reasoning behind each entry.
 
-import type { ImmediateMessage } from './messages.ts';
+import type { EmailKind, ImmediateMessage } from './messages.ts';
 
 // ---------------------------------------------------------------------------
 // Time zones (SPEC D10)
@@ -65,7 +65,28 @@ export interface Flags {
 
 export const FLAGS: Flags = { immediate: true, needsAttention: true, digest: true };
 
-export type ImmediateEmail = 'received' | 'shipped' | 'ready' | 'attention';
+export type ImmediateEmail = 'received' | 'shipped' | 'ready' | 'attention' | 'resolved';
+
+/**
+ * Emails a customer can't turn off (SPEC D14): something irreplaceable may be
+ * at risk, and we need them to reply or call. If we send that, we also send
+ * the news that it's fixed.
+ */
+export const ALWAYS_SENT = ['attention', 'resolved'] as const satisfies readonly EmailKind[];
+
+/** Emails a customer can choose to get or not. */
+export type OptionalEmail = Exclude<EmailKind, (typeof ALWAYS_SENT)[number]>;
+
+export type CustomerEmails = Record<string, readonly OptionalEmail[]>;
+
+/**
+ * Customers who chose which emails they get (SPEC D14). Each one gets only the
+ * emails listed, plus ALWAYS_SENT. A customer who isn't here gets everything.
+ * This is the customer's choice, separate from FLAGS: an email needs both.
+ */
+export const CUSTOMER_EMAILS: CustomerEmails = {
+  cus_77: ['ready'], // only wants to hear when their memories are ready
+};
 
 export type SendRule =
   /** Its own email right away (once per dedupe key). Bad news may wait overnight. */
@@ -76,6 +97,15 @@ export type SendRule =
   | { send: 'never'; why: string };
 
 export type EventRule = TrackRule & SendRule;
+
+/**
+ * An item we gave the family bad news about is now digitized, and no digest
+ * will tell them (SPEC D15). No event maps to this: the engine sends it.
+ */
+export const RESOLVED_EMAIL = { email: 'resolved', flag: 'needsAttention' } as const satisfies {
+  email: ImmediateEmail;
+  flag: keyof Flags;
+};
 
 export const EVENT_RULES = {
   box_received: { track: 'shared', send: 'immediate', email: 'received', flag: 'immediate' },
@@ -95,6 +125,7 @@ export const CARRIES_BAD_NEWS: Record<ImmediateEmail, (m: ImmediateMessage) => b
   attention: () => true,
   ready: (m) => m.email === 'ready' && m.unrecovered.length > 0,
   received: () => false,
+  resolved: () => false,
   shipped: () => false,
 };
 
@@ -106,6 +137,7 @@ export const CARRIES_BAD_NEWS: Record<ImmediateEmail, (m: ImmediateMessage) => b
 export const RELEASE_ORDER: Record<ImmediateEmail | 'digest', number> = {
   ready: 0,
   attention: 1,
+  resolved: 2, // never held
   received: 2,
   shipped: 2,
   digest: 3, // last, so it reflects anything released at the same moment

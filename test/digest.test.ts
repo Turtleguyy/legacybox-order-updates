@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { run, type Decision, type RunOptions } from '../src/engine.ts';
+import { type Decision, type RunOptions } from '../src/engine.ts';
 import type { OrderEvent } from '../src/events.ts';
 import type { DigestMessage, ItemRef } from '../src/messages.ts';
 import { renderDigest, unlabeledSummary } from '../src/render/digest.ts';
-import { ev, realEvents } from './helpers.ts';
+import { ev, realEvents, run } from './helpers.ts';
 
 const digests = (r: ReturnType<typeof run>) =>
   r.sent.filter((d): d is Decision & { message: DigestMessage } => d.message?.email === 'digest');

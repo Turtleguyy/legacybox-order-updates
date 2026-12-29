@@ -1,7 +1,7 @@
 import type { ImmediateMessage } from '../messages.ts';
 import { ATTENTION_REASON_FALLBACK, ATTENTION_REASONS, HELP_ASK } from '../rules.ts';
 import { emailPage, h1, html, p, raw, type RenderedEmail } from './layout.ts';
-import { itemName, noun, orderName } from './words.ts';
+import { itemName, noun, orderName, quoted } from './words.ts';
 
 export function renderImmediate(m: ImmediateMessage): RenderedEmail {
   const order = orderName(m.orderId);
@@ -10,7 +10,11 @@ export function renderImmediate(m: ImmediateMessage): RenderedEmail {
       return emailPage(
         `We've got your box (${order})`,
         h1("We've got your box") +
-          p(html`It arrived safely at our studio. Next, we'll count everything inside, and you'll get a short update each evening while we work.`),
+          p(
+            m.eveningUpdates
+              ? html`It arrived safely at our studio. Next, we'll count everything inside, and you'll get a short update each evening while we work.`
+              : html`It arrived safely at our studio. Next, we'll count everything inside and get to work.`,
+          ),
       );
 
     case 'shipped':
@@ -52,6 +56,20 @@ export function renderImmediate(m: ImmediateMessage): RenderedEmail {
           p(html`${reason}`) +
           p(html`We know this might be the only copy. ${HELP_ASK}`) +
           p(html`Everything else in your order is carrying on as normal.`),
+      );
+    }
+
+    case 'resolved': {
+      const name = m.item.label
+        ? html`Your ${noun(m.item.format)} labeled <strong>“${m.item.label}”</strong>`
+        : html`The ${noun(m.item.format)} we wrote to you about`;
+      return emailPage(
+        `Good news: ${quoted(m.item)} is done (${order})`,
+        h1(`Good news about ${quoted(m.item)}`) +
+          p(html`${raw(name)} is done and safely digitized.`) +
+          (m.afterReady
+            ? p(html`When we wrote to say your memories were ready, we hadn't been able to recover it. We're so glad to say we now have.`)
+            : ''),
       );
     }
   }

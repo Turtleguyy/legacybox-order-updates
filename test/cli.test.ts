@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -12,10 +12,10 @@ describe('CLI', () => {
   const log: LogEntry[] = JSON.parse(readFileSync(join(out, 'sent-log.json'), 'utf8'));
   const engine = run(realEvents());
 
-  it('writes one HTML file per email sent: 8 immediate and 9 digests', () => {
+  it('writes one HTML file per email sent: 7 immediate and 2 digests', () => {
     const files = readdirSync(join(out, 'emails'));
-    expect(files).toHaveLength(17);
-    expect(files.filter((f) => f.includes('_digest_'))).toHaveLength(9);
+    expect(files).toHaveLength(9);
+    expect(files.filter((f) => f.includes('_digest_'))).toHaveLength(2);
     for (const f of files) expect(readFileSync(join(out, 'emails', f), 'utf8').startsWith('<!DOCTYPE html>')).toBe(true);
   });
 
@@ -33,8 +33,16 @@ describe('CLI', () => {
   });
 
   it('honors --until', () => {
-    const early = mkdtempSync(join(tmpdir(), 'order-updates-'));
-    main(['--events', EVENTS_PATH.pathname, '--out', early, '--until', '2026-12-06T12:00:00Z']);
-    expect(readdirSync(join(early, 'emails'))).toHaveLength(16);
+    // One counted event, whose digest is due at 6pm Central (00:00Z).
+    const dir = mkdtempSync(join(tmpdir(), 'order-updates-'));
+    const events = join(dir, 'events.json');
+    const counted = { event_id: 'evt_1', order_id: 'ord_1', customer_id: 'cus_88', type: 'items_counted', occurred_at: '2026-12-08T15:00:00Z', data: { counts: { VHS: 1 } } };
+    writeFileSync(events, JSON.stringify([counted]));
+    const count = (...extra: string[]) => {
+      main(['--events', events, '--out', join(dir, 'out'), ...extra]);
+      return readdirSync(join(dir, 'out', 'emails')).length;
+    };
+    expect(count()).toBe(1);
+    expect(count('--until', '2026-12-08T23:59:59Z')).toBe(0);
   });
 });

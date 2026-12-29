@@ -1,8 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { run } from '../src/engine.ts';
 import type { ImmediateMessage } from '../src/messages.ts';
 import { renderImmediate } from '../src/render/immediate.ts';
-import { realEvents } from './helpers.ts';
+import { realEvents, run } from './helpers.ts';
 
 const ids = { orderId: 'ord_1042', customerId: 'cus_77' };
 const text = (html: string) => html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ');

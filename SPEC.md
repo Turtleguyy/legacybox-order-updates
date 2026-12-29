@@ -16,9 +16,11 @@ Built from BRIEF.md. This spec covers the piece that decides what a family hears
 | D8  | **One counted unit = one item.** Unlabeled items fall back to format nouns (singular and plural) from the rules file, with "item/items" for unknown formats.                                                                                                                                                |
 | D9  | **Clock.** Arrival time = the latest `occurred_at` seen so far in file order. A timer fires once the clock moves past its time. At the end of the input, timers fire up to `--until`. If `--until` isn't given, they fire up to the first 6pm Chicago cutoff at or after the last arrival, so the final digest goes out (and any alert held from the night before is released).  |
 | D10 | **Time zones (assumption).** cus_77 = America/New_York, cus_88 = America/Los_Angeles. An unknown customer falls back to America/Chicago and is marked in the sent log. Time zones are handled with `Intl` only, plus a small wall-clock → UTC helper.                                                       |
-| D11 | **Feature flags** `digest`, `needsAttention` and `immediate` are booleans in the rules config, all on. An update blocked by a flag goes in the log as dropped (`flag_off`). The "couldn't recover" section of the ready email is attention content, so it's included only when `needsAttention` is on. When that flag is off, support reaches out directly, and the ready email still says "everything we could digitize", never "everything from your order". There's no per-customer stop setting yet. |
+| D11 | **Feature flags** `digest`, `needsAttention` and `immediate` are booleans in the rules config, all on. An update blocked by a flag goes in the log as dropped (`flag_off`). The "couldn't recover" section of the ready email is attention content, so it's included only when `needsAttention` is on. When that flag is off, support reaches out directly, and the ready email still says "everything we could digitize", never "everything from your order". Per-customer choices are separate (D14). |
 | D12 | **Output.** Every email sent, immediate or digest, is rendered to `out/emails/*.html`. `out/sent-log.json` lists every decision: sent, held, or dropped, with the reason. An event that contradicts earlier ones (an order changing customer) is logged as dropped `invalid` and the run carries on; a file that can't be parsed at all stops the run with a clear error. |
 | D13 | **Ready names unrecovered items.** When the digital track reaches ready, any item still marked needs attention is treated as couldn't be recovered (an assumption, listed as an open question in the brief). The ready email names each one by label, or by fallback ("1 VHS tape"), with the same warm "Reply or call us so we can help." It names them whether or not an alert was sent before. |
+| D14 | **Customer email choices.** `CUSTOMER_EMAILS` lists the emails a customer chose: `received`, `ready`, `shipped`, `digest`. Unlisted customers get everything. It's a list of what they want, so a new email type isn't turned on for someone who asked for less. Needs-attention emails, and the news that the item is fixed (D15), always go out (`ALWAYS_SENT`) and can't be listed; only the `needsAttention` flag stops them. An email needs both its flag and the customer's choice; one blocked by the choice is logged as dropped `customer_off`. Order state is tracked as usual. The ready email names unrecovered items whatever the customer chose. The received email promises evening updates, and the digest promises a ready email, only if that email is on for the customer. |
+| D15 | **Bad news is always followed by the good news.** When an item is digitized and the family has heard it was in trouble (its alert was sent, or the ready email named it), they're told. Normally the digest does it (D7). A separate `resolved` email goes out when no digest will: the customer turned the digest off, or the digital track is already at ready. It's sent right away, even overnight, once per item (`resolved:{order}:{item}`). Customers can't turn it off (`ALWAYS_SENT`); the `needsAttention` flag stops it. If a ready email is still held for the morning, that covers it (dropped `covered_by_ready`). Good news left to a digest is checked at the cutoff: if it isn't in a digest that went out (the news went stale when ready arrived, or the `digest` flag is off) and the ready email is off for that customer too, `resolved` is sent then. If they do get the ready email, that covers it. |
 
 ## Rules table
 
@@ -65,7 +67,7 @@ Engine { clock (arrival), seenEventIds, orders, timers (sorted by time),
   4. Apply the event to state.
   5. Evaluate the rules.
 
-**Expected outcome on events.json:**
+**Expected outcome on events.json, with no customer choices:**
 
 | Order             | Immediate (sent at, UTC)                                                                                      | Digests (Chicago date: done/total)                                                       |
 | ----------------- | ------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
@@ -74,6 +76,8 @@ Engine { clock (arrival), seenEventIds, orders, timers (sorted by time),
 | ord_1043 (cus_77) | received 12-03 14:00 · attention itm_88 held → 12-05 13:00                                                    | 12-03: 0/142 · 12-04: 40/142 · 12-05: 78/142, 1 looked after · 12-06: 96/142 (end flush) |
 
 That's 9 digests and 8 immediate emails, and cus_77 gets two digests on 12-03 with distinct subjects.
+
+With the choices in `rules.ts` (cus_77: ready only), ord_1042 gets attention, resolved (12-03 20:05) and ready, ord_1043 gets attention, and ord_2001 is unchanged. That's 9 emails: 7 immediate and 2 digests.
 
 ## Layout and commands
 
@@ -151,4 +155,26 @@ Tests:
 - With the `digest` flag off → no digests (each logged as `flag_off`), and the immediate emails are unchanged. With `needsAttention` off → no "looking after" note and no good news.
 - _Synthetic:_ the cutoff follows Central DST (23:00Z in July). A late event goes in the digest for when it arrived. A day with only immediate news gets no digest. A stale re-scan doesn't trigger one.
 - _Synthetic:_ an alert held overnight and resolved before 8am → the item appears as a normal digitized item, with no good-news line.
-- The CLI writes one HTML file per send (17), a `sent-log.json` that matches the engine's decisions, and an index linking every email. `--until` is honored.
+- The CLI writes one HTML file per send (9, with the choices in `rules.ts`), a `sent-log.json` that matches the engine's decisions, and an index linking every email. `--until` is honored.
+
+### Slice 4: customer email choices
+
+Covers `CUSTOMER_EMAILS`, the always-sent rule, and copy that depends on other emails (D14).
+
+Tests (`test/customer-emails.test.ts`; the other engine tests run with no customer choices):
+
+- cus_77 gets only ready, needs-attention and resolved emails. ord_2001's decisions and messages are identical with and without cus_77's choices.
+- Turning off each email drops only that one (without the digest, Wedding's good news gets its own email). An empty list leaves only needs-attention and resolved emails.
+- Every email turned off is logged as `customer_off`, and order state is unchanged.
+- _Synthetic:_ the `needsAttention` flag still stops alerts. A ready-only customer's ready email names unrecovered items and keeps the overnight hold. With ready off, an overnight alert is still sent at 8am.
+- _Synthetic:_ the received and digest emails don't promise an email the customer turned off.
+
+### Slice 5: good news without a digest
+
+Covers the `resolved` email (D15). Tests (`test/resolved.test.ts`, all synthetic):
+
+- Digest turned off: sent right away, even overnight, once per item. Not sent if the alert never went out. With the digest on, only the digest says it.
+- After ready: sent whether or not the customer gets the digest, and corrects the ready email if that named the item. Also sent when the alert came after ready. Left to a ready email that's still held. Nothing is sent for an item they never heard about.
+- The `needsAttention` flag stops it. The `digest` flag doesn't stop it.
+- Digitized and ready on the same day, with ready emails off: the digest is dropped as stale, and `resolved` is sent at the cutoff. Also sent when the digest goes out with only other news, or the `digest` flag is off. Not sent when the digest or the ready email carried it, and never twice.
+- Unlabeled items are named by format, and labels are escaped once.
